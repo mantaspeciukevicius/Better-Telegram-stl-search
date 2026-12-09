@@ -4,9 +4,10 @@ import re
 import secrets
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from aiogram import BaseMiddleware, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telethon.errors import FloodWaitError, RPCError
@@ -19,6 +20,8 @@ from app.search import ARCHIVES, live_query_terms, live_rank, normalize, query_v
 
 SCOPES = {"joined": "Joined", "unjoined": "Unjoined", "both": "Both", "private": "Private"}
 PRIVATE_POST_LINK = re.compile(r"https://t\.me/c/(\d+)/(\d+)(?:[/?].*)?$")
+BASIC_POST_LINK = re.compile(r"tg://openmessage\?chat_id=(\d+)&message_id=\d+$")
+LIVE_FURTHER_LIMIT = 5
 
 
 @dataclass
@@ -30,15 +33,51 @@ class LiveEntry:
     note: str = ""
     channel_post: tuple[int, int] | None = None
 
+
+@dataclass
+class SearchHit:
+    row: tuple
+    title: str
+    rank: tuple
+    match: str
+    reader: object = None
+    indexed: dict | None = None
+
+    @property
+    def identity(self):
+        _, link, filename, _, _, size, _, _ = self.row
+        return (normalize(filename), size) if size else (filename, link, self.title)
+
+
+@dataclass
+class UnifiedSearch:
+    sender: int
+    owner: bool
+    query: str
+    stl: bool
+    readers: dict
+    pending: dict
+    expires: float
+    hits: dict = field(default_factory=dict)
+    searched: set = field(default_factory=set)
+    failures: dict = field(default_factory=dict)
+    checked_posts: set = field(default_factory=set)
+    verified_posts: set = field(default_factory=set)
+    further_rounds: int = 0
+
+    @property
+    def can_fetch(self):
+        return self.further_rounds < LIVE_FURTHER_LIMIT and any(self.pending.values())
+
 HELP = """Private Telegram File Search
 
 Use Joined, Unjoined or Both for public sources. Private searches only approved private groups.
 Choose a scope button or put the scope before your query.
 Example: /stl unjoined Tiny Legends
 
-/search <query> · Search live files in joined groups
+/search <query> · Search live joined groups and the file index
 /stl <query> · Search STL filenames
-/myfiles <query> · Search live files in joined Telegram groups
+/myfiles <query> · Search live joined groups and the file index
 /deepsearch <query> · Expand source discovery and scan
 /channels <query> · Find and sample public sources
 /index @channel · Scan a public source
@@ -258,97 +297,213 @@ class UI:
         ])
         return "\n\n".join(lines), keyboard(buttons)
 
-    async def personal_search(self, message, query, stl=False):
-        sender = message.from_user.id
-        combined = sender == getattr(self.settings, "owner_id", None)
-        connected = self.inventory.readers.values() if self.inventory else ()
-        readers = [reader for reader in connected if combined or reader.account_id == sender]
-        if not readers:
-            await message.answer("No Telegram readers are connected. Use /search both to search the public index.")
-            return
+    def hit_action(self, sender, number, hit):
+        if hit.indexed is not None:
+            return self.indexed_result_action(sender, number, hit.indexed)
+        return self.live_result_action(sender, number, hit.row, hit.reader)
 
-        terms = live_query_terms(query)
+    def merge_hits(self, state, hits, *, reorder=False):
+        for hit in hits:
+            previous = state.hits.get(hit.identity)
+            if previous is None:
+                state.hits[hit.identity] = hit
+                continue
+            if previous.indexed is not None and hit.indexed is None:
+                public_live = hit.row[1].startswith("https://t.me/") and not PRIVATE_POST_LINK.fullmatch(hit.row[1])
+                if previous.indexed["visibility"] == "private" and public_live:
+                    state.hits[hit.identity] = hit
+                    continue
+            current_action, _ = self.hit_action(state.sender, 0, hit)
+            previous_action, _ = self.hit_action(state.sender, 0, previous)
+            direct, previous_direct = bool(current_action and current_action.url), bool(previous_action and previous_action.url)
+            if (direct, hit.rank, hit.indexed is None) > (previous_direct, previous.rank, previous.indexed is None):
+                state.hits[hit.identity] = hit
+        if reorder:
+            state.hits = dict(sorted(state.hits.items(),
+                                     key=lambda result: (result[1].rank, result[1].row[7]), reverse=True))
 
-        async def search(reader):
+    def indexed_search_hits(self, state):
+        variants = query_variants(state.query)
+        for scope in ("both", "private") if state.owner else ("both",):
+            primary, archives = self.matching_rows(state.query, state.stl, True, scope)
+            for record in primary + archives:
+                rank, match = live_rank(variants, record["filename"], record["caption"], record["ext"])
+                row = (record["message"], record["link"], record["filename"], record["ext"],
+                       record["mime"], record["size"], "", record["uploaded"])
+                indexed = {key: value for key, value in record.items() if key != "caption"}
+                yield SearchHit(row, record["title"], rank, match, indexed=indexed)
+
+    def blocked_live_sources(self):
+        blocked = self.db.read("SELECT chat,username FROM blocked_sources")
+        return ({row["chat"] for row in blocked},
+                {row["username"].casefold() for row in blocked if row["username"]})
+
+    @staticmethod
+    def live_source_blocked(link, blocked_ids, blocked_names):
+        channel, basic = PRIVATE_POST_LINK.fullmatch(link), BASIC_POST_LINK.fullmatch(link)
+        if channel:
+            peer = int(channel[1])
+            return peer in blocked_ids or utils.get_peer_id(types.PeerChannel(peer)) in blocked_ids
+        if basic:
+            return -int(basic[1]) in blocked_ids
+        if link.startswith("https://t.me/"):
+            return link.removeprefix("https://t.me/").partition("/")[0].casefold() in blocked_names
+        return False
+
+    async def fetch_live_hits(self, state, *, initial=False):
+        async def search(alias, reader):
+            pending = state.pending[alias]
+            continuation = []
             matches = []
-            searched = 0
+            searched = False
             failure = None
             try:
                 async with asyncio.timeout(20):
-                    for term in terms:
-                        matches.extend(await reader.personal_files(term))
-                        searched += 1
+                    for _ in range(len(pending) if initial else min(1, len(pending))):
+                        term, cursor = pending[0]
+                        page = getattr(reader, "personal_files_page", None)
+                        if page:
+                            hits, next_cursor = await page(term, cursor)
+                        else:
+                            hits, next_cursor = await reader.personal_files(term), None
+                        pending.pop(0)
+                        if next_cursor is not None:
+                            continuation.append((term, next_cursor))
+                        matches.extend(hits)
+                        searched = True
             except FloodWaitError as error:
                 failure = f"Telegram cooldown ({error.seconds}s)"
             except (RPCError, OSError, asyncio.TimeoutError):
                 failure = "Telegram search unavailable"
-            return matches, searched, failure
+            pending.extend(continuation)
+            return alias, reader, matches, searched, failure
 
-        responses = await asyncio.gather(*(search(reader) for reader in readers))
-        variants = query_variants(query)
-        _, requested_extension = split_query(query)
-        rows = []
-        failures = []
-        searched_accounts = 0
-        for reader, (matches, searched, failure) in zip(readers, responses):
-            searched_accounts += bool(searched)
+        aliases = [alias for alias in state.readers if state.pending[alias]]
+        responses = await asyncio.gather(*(search(alias, state.readers[alias]) for alias in aliases))
+        variants = query_variants(state.query)
+        _, requested_extension = split_query(state.query)
+        blocked = self.blocked_live_sources()
+        hits = []
+        for alias, reader, matches, searched, failure in responses:
+            if searched:
+                state.searched.add(alias)
             if failure:
-                note = " · partial results" if searched else ""
-                failures.append(f"{reader.account_label}: {failure}{note}")
+                note = " · partial results" if alias in state.searched else ""
+                state.failures[alias] = f"{reader.account_label}: {failure}{note}"
+            else:
+                state.failures.pop(alias, None)
             for row, title in matches:
-                _, _, filename, extension, _, _, caption, uploaded = row
+                _, link, filename, extension, _, _, caption, uploaded = row
                 if requested_extension and extension != requested_extension:
                     continue
-                if stl and extension != "stl" and extension not in ARCHIVES:
+                if state.stl and extension != "stl" and extension not in ARCHIVES:
+                    continue
+                if self.live_source_blocked(link, *blocked):
                     continue
                 rank, match = live_rank(variants, filename, caption, extension)
-                rows.append((rank, uploaded, row, title, reader, match))
-        rows.sort(key=lambda result: result[:2], reverse=True)
+                hits.append(SearchHit((*row[:6], "", uploaded), title, rank, match, reader=reader))
+        hits.sort(key=lambda hit: (hit.rank, hit.row[7]), reverse=True)
+        self.merge_hits(state, hits, reorder=initial)
+        return any(response[3] for response in responses)
 
-        scope = f"Joined groups · {searched_accounts}/{len(readers)} accounts searched" if combined else "Your Telegram groups"
-        header = [f"{clip(query)} · {scope}", *failures]
-        if searched_accounts:
-            header.append("Coverage · One Telegram results page per search term and account")
-        unique = {}
-        for _, _, row, title, reader, match in rows:
-            _, link, filename, _, _, size, _, _ = row
-            identity = (normalize(filename), size) if size else (filename, link, title)
-            open_link = self.live_open_link(sender, row, reader)
-            previous = unique.get(identity)
-            if previous is None or (open_link and not previous[4]):
-                unique[identity] = (row, title, reader, match, open_link)
-        separate_categories = False
-        if stl:
-            stls = sum(row[3] == "stl" for row, *_ in unique.values())
-            archives = len(unique) - stls
-            separate_categories = bool(stls and archives)
+    def unified_entries(self, state):
+        indexed_ids = [hit.indexed["rowid"] for hit in state.hits.values() if hit.indexed is not None]
+        eligible = set()
+        if indexed_ids:
+            slots = ",".join("?" for _ in indexed_ids)
+            eligible = {row[0] for row in self.db.read(
+                f"""SELECT d.rowid FROM documents d JOIN sources s ON d.chat=s.id
+                WHERE d.rowid IN ({slots}) AND s.accessible
+                AND NOT EXISTS (SELECT 1 FROM blocked_sources b WHERE b.chat=s.id OR b.username=s.username)
+                AND (s.visibility='public' OR (? AND EXISTS (
+                    SELECT 1 FROM private_grants g JOIN source_memberships m
+                    ON g.chat=m.chat AND g.reader=m.reader AND m.joined WHERE g.chat=s.id)))""",
+                (*indexed_ids, state.owner),
+            )}
+        entries = []
+        blocked = self.blocked_live_sources()
+        for hit in state.hits.values():
+            if hit.indexed is not None and hit.indexed["rowid"] not in eligible:
+                continue
+            _, link, filename, extension, _, _, _, uploaded = hit.row
+            if hit.indexed is None and self.live_source_blocked(link, *blocked):
+                continue
+            number = len(entries) + 1
+            action, note = self.hit_action(state.sender, number, hit)
+            archive = extension in ARCHIVES
+            category = f"{extension.upper()} archive" if archive else extension.upper()
+            source = "Indexed" if hit.indexed is not None else "Live"
+            label = (f"{number}. {clip(filename, 128)}\n{category} · {hit.match}"
+                     f"\n{clip(hit.title, 64)} · {uploaded[:10]} · {source}")
+            private_post = PRIVATE_POST_LINK.fullmatch(link)
+            candidate = tuple(map(int, private_post.groups())) if private_post and action and not action.url else None
+            if candidate in state.verified_posts:
+                action, note = result_action(number, filename, link=link)
+            elif candidate and hit.reader:
+                note = f"Found via {clip(hit.reader.account_label, 35)}"
+            entries.append(LiveEntry(number, label, action, archive, note, candidate))
+        return entries
+
+    async def unified_page(self, state, key, *, category="all", page=0, checking=False, notice=None):
+        entries = self.unified_entries(state)
+        if state.owner:
+            scope = f"{len(state.searched)}/{len(state.readers)} accounts searched"
+        else:
+            scope = "Your Telegram groups"
+        header = [f"{clip(state.query)} · {scope} · Live + index", *state.failures.values()]
+        if checking:
+            header.append("Checking Telegram for more matches.")
+        elif state.further_rounds >= LIVE_FURTHER_LIMIT:
+            header.append("Live search reached its page limit.")
+        elif state.readers:
+            header.append("Live search checks one Telegram page per account and term at a time.")
+        else:
+            header.append("No live readers connected.")
+        if notice:
+            header.append(notice)
+        stls = sum(not entry.archive for entry in entries) if state.stl else 0
+        archives = len(entries) - stls if state.stl else 0
+        separate_categories = bool(stls and archives)
+        if state.stl:
             header.append(f"Standalone STL files · {stls} | Archives · {archives}")
             if archives:
                 header.append("Archive contents are unverified.")
-        if not unique and searched_accounts:
-            header.append("No matching files in the Telegram results checked.")
+        if category != "all" and not separate_categories:
+            category = "all"
+        if not entries:
+            header.append("No matching files in the index or Telegram results checked.")
+        visible = self.live_entries(entries, category)
+        page = min(page, max(0, (len(visible) - 1) // 10))
+        if not checking:
+            await self.verify_live_page(state, entries, category, page)
+        return self.live_page(header, entries, key, separate_categories, category, page,
+                              can_fetch=state.can_fetch and not checking)
 
-        entries = []
-        for number, (row, title, reader, match, _) in enumerate(unique.values(), 1):
-            _, _, filename, extension, _, _, _, uploaded = row
-            action, note = self.live_result_action(sender, number, row, reader)
-            category = f"{extension.upper()} archive" if extension in ARCHIVES else extension.upper()
-            label = f"{number}. {clip(filename, 140)}\n{category} · {match}\n{clip(title, 75)} · {uploaded[:10]}"
-            private_post = PRIVATE_POST_LINK.fullmatch(row[1])
-            candidate = tuple(map(int, private_post.groups())) if private_post and action and not action.url else None
-            if candidate:
-                note = f"Found via {clip(reader.account_label, 35)}"
-            entries.append(LiveEntry(number, label, action, extension in ARCHIVES, note, candidate))
-
-        key = None
-        if len(entries) > 10 or separate_categories:
-            key = secrets.token_urlsafe(12)
-            self.live_views[key] = (sender, time.monotonic() + 15 * 60, header, entries, separate_categories)
-            if len(self.live_views) > 40:
-                self.live_views.popitem(last=False)
-        await self.verify_live_page(sender, entries, "all", 0)
-        text, markup = self.live_page(header, entries, key, separate_categories)
-        await message.answer(text, reply_markup=markup)
+    async def personal_search(self, message, query, stl=False):
+        sender = message.from_user.id
+        owner = sender == getattr(self.settings, "owner_id", None)
+        connected = self.inventory.readers if self.inventory else {}
+        readers = {alias: reader for alias, reader in connected.items() if owner or reader.account_id == sender}
+        terms = live_query_terms(query)
+        key = secrets.token_urlsafe(12)
+        state = UnifiedSearch(sender, owner, query, stl, readers,
+                              {alias: [(term, None) for term in terms] for alias in readers},
+                              time.monotonic() + 15 * 60)
+        self.merge_hits(state, self.indexed_search_hits(state), reorder=True)
+        self.live_views[key] = state
+        if len(self.live_views) > 40:
+            self.live_views.popitem(last=False)
+        response = None
+        if state.hits and readers:
+            text, markup = await self.unified_page(state, key, checking=True)
+            response = await message.answer(text, reply_markup=markup)
+        if readers:
+            await self.fetch_live_hits(state, initial=True)
+        text, markup = await self.unified_page(state, key)
+        if response is None:
+            await message.answer(text, reply_markup=markup)
+        else:
+            await response.edit_text(text, reply_markup=markup)
 
     @staticmethod
     def live_entries(entries, category):
@@ -357,8 +512,8 @@ class UI:
         want_archives = category == "archives"
         return [entry for entry in entries if entry.archive == want_archives]
 
-    async def verify_live_page(self, sender, entries, category, page):
-        alias = self.reader_alias(sender)
+    async def verify_live_page(self, state, entries, category, page):
+        alias = self.reader_alias(state.sender)
         reader = self.inventory.readers.get(alias) if alias else None
         verify = getattr(reader, "verify_live_channel_posts", None)
         if not verify:
@@ -366,7 +521,7 @@ class UI:
         has_channel = getattr(reader, "has_live_channel", None)
         start = page * 10
         current = self.live_entries(entries, category)[start:start + 10]
-        pending = [entry for entry in current if entry.channel_post
+        pending = [entry for entry in current if entry.channel_post and entry.channel_post not in state.checked_posts
                    and (not has_channel or has_channel(entry.channel_post[0]))]
         channels = list(dict.fromkeys(entry.channel_post[0] for entry in pending))[:2]
         selected = [entry for entry in pending if entry.channel_post[0] in channels]
@@ -376,6 +531,8 @@ class UI:
             verified = await asyncio.wait_for(verify([entry.channel_post for entry in selected]), timeout=6)
         except (RPCError, OSError, asyncio.TimeoutError):
             return
+        state.checked_posts.update(entry.channel_post for entry in selected)
+        state.verified_posts.update(verified)
         for entry in selected:
             if entry.channel_post in verified:
                 channel, post = entry.channel_post
@@ -384,7 +541,7 @@ class UI:
             entry.channel_post = None
 
     @classmethod
-    def live_page(cls, header, entries, key, separate_categories, category="all", page=0):
+    def live_page(cls, header, entries, key, separate_categories, category="all", page=0, *, can_fetch=False):
         entries = cls.live_entries(entries, category)
         start = page * 10
         current = entries[start:start + 10]
@@ -403,6 +560,8 @@ class UI:
         more = [button("More results", action=f"live_more:{key}:{category}:{page + 1}")] if start + 10 < len(entries) else []
         if previous or more:
             buttons.append(previous + more)
+        if can_fetch:
+            buttons.append([button("Search further", action=f"live_further:{key}:{category}:{page}")])
         return "\n\n".join(lines), keyboard(buttons) if buttons else None
 
     async def command(self, message):
@@ -590,25 +749,32 @@ class UI:
 
     async def callback(self, event):
         data = event.data or ""
-        if data.startswith("live_more:"):
-            _, _, value = data.partition(":")
+        if data.startswith(("live_more:", "live_further:")):
+            action, _, value = data.partition(":")
             key, _, requested = value.partition(":")
             category, _, raw_page = requested.partition(":")
-            view = self.live_views.get(key)
-            if not view:
-                await event.answer("This view expired. Run the search again.", show_alert=True)
-                return
-            sender, expires, header, entries, separate_categories = view
-            categories = {"all", "stl", "archives"} if separate_categories else {"all"}
+            state = self.live_views.get(key)
             page = int(raw_page) if raw_page.isascii() and raw_page.isdigit() else -1
-            if (sender != event.from_user.id or expires < time.monotonic() or category not in categories
-                    or not 0 <= page * 10 < len(self.live_entries(entries, category))):
+            if (not state or state.sender != event.from_user.id or state.expires < time.monotonic()
+                    or category not in {"all", "stl", "archives"} or not 0 <= page < 1000):
                 await event.answer("This view expired. Run the search again.", show_alert=True)
                 return
             await event.answer()
-            await self.verify_live_page(sender, entries, category, page)
-            text, markup = self.live_page(header, entries, key, separate_categories, category, page)
-            await event.message.edit_text(text, reply_markup=markup)
+            notice = None
+            if action == "live_further" and state.can_fetch:
+                previous_count = len(state.hits)
+                if await self.fetch_live_hits(state):
+                    state.further_rounds += 1
+                    added = len(state.hits) - previous_count
+                    notice = f"Added {added} more matches." if added else "No additional matches on the pages checked."
+                else:
+                    notice = "No new Telegram pages were checked."
+            text, markup = await self.unified_page(state, key, category=category, page=page, notice=notice)
+            try:
+                await event.message.edit_text(text, reply_markup=markup)
+            except TelegramBadRequest as error:
+                if "message is not modified" not in str(error).lower():
+                    raise
             return
         public_only = event.from_user.id == getattr(self.settings, "public_search_user_id", 0)
         if public_only:

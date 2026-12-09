@@ -3,6 +3,7 @@ import re
 import time
 from collections import OrderedDict
 from contextlib import nullcontext
+from dataclasses import dataclass
 from pathlib import PurePath
 from threading import Lock
 
@@ -16,6 +17,18 @@ LIVE_CHANNEL_TTL = 15 * 60
 LIVE_CHANNEL_LIMIT = 256
 LIVE_POST_CHANNEL_LIMIT = 2
 LIVE_POST_BATCH_LIMIT = 25
+LIVE_SEARCH_PAGE_SIZE = 50
+
+
+@dataclass(frozen=True, repr=False)
+class _PersonalFilesCursor:
+    owner: object
+    query: str
+    rate: int
+    peer: types.TypeInputPeer
+    anchor: tuple[int, int]
+    anchors: frozenset[tuple[int, int]]
+    hits: frozenset[tuple[int, int]]
 
 
 def public(chat):
@@ -69,6 +82,7 @@ class Telegram:
         self.reader = reader
         self.provider = "Telegram" if reader == "primary" else f"Telegram:{reader}"
         self.request_lock = asyncio.Lock()
+        self._search_identity = object()
         self._live_channels = OrderedDict()
         self._live_channels_lock = Lock()
 
@@ -96,24 +110,71 @@ class Telegram:
 
     async def personal_files(self, query):
         """One bounded document search using this reader's own Telegram account."""
+        hits, _ = await self.personal_files_page(query)
+        return hits
+
+    async def personal_files_page(self, query, cursor=None):
+        """Return one page and an optional continuation for the same reader and query."""
+        if cursor is not None and (not isinstance(cursor, _PersonalFilesCursor)
+                                   or cursor.owner is not self._search_identity or cursor.query != query):
+            raise ValueError("This Telegram search cursor belongs to a different reader or query")
         result = await self.call(functions.messages.SearchGlobalRequest(
             q=query, filter=types.InputMessagesFilterDocument(), min_date=None, max_date=None,
-            offset_rate=0, offset_peer=types.InputPeerEmpty(), offset_id=0, limit=50,
+            offset_rate=cursor.rate if cursor else 0,
+            offset_peer=cursor.peer if cursor else types.InputPeerEmpty(),
+            offset_id=cursor.anchor[1] if cursor else 0, limit=LIVE_SEARCH_PAGE_SIZE,
         ), cache_entities=False)
         self._remember_live_channels(result.chats)
         chats = {utils.get_peer_id(chat): chat for chat in result.chats if joined(chat)}
+        seen_hits = set(cursor.hits) if cursor else set()
         rows = []
         for message in result.messages:
             peer = getattr(message, "peer_id", None)
-            if peer is None or utils.get_peer_id(peer) not in chats:
+            if peer is None:
                 continue
-            chat = chats[utils.get_peer_id(peer)]
+            peer_id = utils.get_peer_id(peer)
+            chat = chats.get(peer_id)
+            key = (peer_id, message.id)
+            if chat is None or key in seen_hits:
+                continue
             row = attachment(chat, message, basic_group_link=True)
             if row:
                 # Rank live hits against captions without saving private captions in the index.
                 live_row = (*row[:6], message.message or "", row[7])
                 rows.append((live_row, chat.title))
-        return rows
+                seen_hits.add(key)
+        return rows, self._personal_files_continuation(query, result, cursor, seen_hits)
+
+    def _personal_files_continuation(self, query, result, cursor, seen_hits):
+        if not isinstance(result, types.messages.MessagesSlice):
+            return None
+        # Telegram's continuation is based on the raw results, including posts
+        # the bot doesn't display. A filtered page can still lead to older hits.
+        entities = {utils.get_peer_id(entity): entity for entity in (*result.users, *result.chats)}
+        anchors = cursor.anchors if cursor else frozenset()
+        for message in reversed(result.messages):
+            peer = getattr(message, "peer_id", None)
+            date = getattr(message, "date", None)
+            if peer is None or (date is None and result.next_rate is None):
+                continue
+            peer_id = utils.get_peer_id(peer)
+            anchor = (peer_id, message.id)
+            try:
+                if cursor and cursor.anchor[0] == peer_id:
+                    input_peer = cursor.peer
+                else:
+                    input_peer = utils.get_input_peer(entities.get(peer_id, peer))
+            except (TypeError, ValueError):
+                continue
+            if isinstance(input_peer, types.InputPeerEmpty):
+                continue
+            if anchor in anchors:
+                break
+            rate = result.next_rate if result.next_rate is not None else int(date.timestamp())
+            return _PersonalFilesCursor(
+                self._search_identity, query, rate, input_peer, anchor, anchors | {anchor}, frozenset(seen_hits),
+            )
+        return None
 
     def _remember_live_channels(self, chats):
         expires = time.monotonic() + LIVE_CHANNEL_TTL

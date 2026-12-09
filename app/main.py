@@ -80,7 +80,7 @@ async def main():
             allowed.setdefault(row["chat"], set()).add(row["reader"])
         ui.inventory = Inventory(db, readers, settings.inventory_interval_seconds, allowed,
                                  network_lock=network_lock, storage=lambda: not storage.usage().blocked)
-        ui.jobs = Jobs(db, next(iter(readers.values()), None),
+        ui.jobs = Jobs(db, readers,
                        Directory(db) if settings.directory_enabled else None, settings, ui.notify,
                        network_lock=network_lock)
 
