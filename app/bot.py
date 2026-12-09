@@ -22,6 +22,8 @@ SCOPES = {"joined": "Joined", "unjoined": "Unjoined", "both": "Both", "private":
 PRIVATE_POST_LINK = re.compile(r"https://t\.me/c/(\d+)/(\d+)(?:[/?].*)?$")
 BASIC_POST_LINK = re.compile(r"tg://openmessage\?chat_id=(\d+)&message_id=\d+$")
 LIVE_FURTHER_LIMIT = 5
+LIVE_VIEW_IDLE_SECONDS = 15 * 60
+LIVE_CARD_HEADER = re.compile(r"(.+) · (?:[0-9]+/[0-9]+ accounts searched|Your Telegram groups) · Live \+ index")
 
 
 @dataclass
@@ -454,13 +456,13 @@ class UI:
             entries.append(LiveEntry(number, label, action, archive, note, candidate))
         return entries
 
-    async def unified_page(self, state, key, *, category="all", page=0, checking=False, notice=None):
+    async def unified_page(self, state, key, *, category="all", page=0, checking=False, notice=None, reloaded=False):
         entries = self.unified_entries(state)
         if state.owner:
             scope = f"{len(state.searched)}/{len(state.readers)} accounts searched"
         else:
             scope = "Your Telegram groups"
-        header = [f"{clip(state.query)} · {scope} · Live + index", *state.failures.values()]
+        header = [f"{clip(state.query, 160)} · {scope} · Live + index", *state.failures.values()]
         if checking:
             header.append("Checking Telegram for more matches.")
         elif state.further_rounds >= LIVE_FURTHER_LIMIT:
@@ -469,8 +471,6 @@ class UI:
             header.append("Live search is bounded. Search further also checks linked posts.")
         else:
             header.append("No live readers connected.")
-        if notice:
-            header.append(notice)
         stls = sum(not entry.archive for entry in entries) if state.stl else 0
         archives = len(entries) - stls if state.stl else 0
         separate_categories = bool(stls and archives)
@@ -483,36 +483,79 @@ class UI:
         if not entries:
             header.append("No matching files in the index or Telegram results checked.")
         visible = self.live_entries(entries, category)
-        page = min(page, max(0, (len(visible) - 1) // 10))
+        last_page = max(0, (len(visible) - 1) // 10)
+        if reloaded:
+            notice = "Reloaded this search. Result order may have changed."
+            if page > last_page:
+                notice += " The requested page is no longer available."
+                if state.can_fetch:
+                    notice += " Tap Search further to check for more matches."
+        if notice:
+            header.append(notice)
+        page = min(page, last_page)
         if not checking:
             await self.verify_live_page(state, entries, category, page)
         return self.live_page(header, entries, key, separate_categories, category, page,
                               can_fetch=state.can_fetch and not checking)
 
-    async def personal_search(self, message, query, stl=False):
-        sender = message.from_user.id
+    def new_live_search(self, sender, query, stl, *, key=None):
         owner = sender == getattr(self.settings, "owner_id", None)
         connected = self.inventory.readers if self.inventory else {}
         readers = {alias: reader for alias, reader in connected.items() if owner or reader.account_id == sender}
         terms = live_query_terms(query)
-        key = secrets.token_urlsafe(12)
+        key = key or secrets.token_urlsafe(12)
         state = UnifiedSearch(sender, owner, query, stl, readers,
                               {alias: [(term, None) for term in terms] for alias in readers},
-                              time.monotonic() + 15 * 60)
+                              time.monotonic() + LIVE_VIEW_IDLE_SECONDS)
         state.context_pending = {alias for alias, reader in readers.items() if hasattr(reader, "context_files")}
         self.merge_hits(state, self.indexed_search_hits(state), reorder=True)
+        self.remember_live_view(key, state)
+        return key, state
+
+    def remember_live_view(self, key, state):
+        state.expires = time.monotonic() + LIVE_VIEW_IDLE_SECONDS
         self.live_views[key] = state
+        self.live_views.move_to_end(key)
         if len(self.live_views) > 40:
             self.live_views.popitem(last=False)
-        response = None
-        if state.hits and readers:
-            text, markup = await self.unified_page(state, key, checking=True)
-            response = await message.answer(text, reply_markup=markup)
-        if readers:
+
+    async def load_initial_live_results(self, state):
+        if state.readers:
             await self.fetch_live_hits(state, initial=True)
             if not state.hits and state.context_pending:
                 await self.fetch_live_hits(state, context_only=True)
+
+    def recover_live_query(self, event):
+        # A visible card can be rebuilt after a restart without saving private
+        # search results or Telegram cursors to disk.
+        sender = event.from_user.id
+        allowed = {getattr(self.settings, name, None) for name in ("owner_id", "public_search_user_id")}
+        message = event.message
+        chat = getattr(message, "chat", None)
+        author = getattr(message, "from_user", None)
+        bot_id = getattr(self.bot, "id", None)
+        if (sender not in allowed or not chat or chat.type != "private" or chat.id != sender
+                or not author or not bot_id or author.id != bot_id):
+            return None
+        lines = (getattr(message, "text", None) or "").splitlines()
+        header = LIVE_CARD_HEADER.fullmatch(lines[0]) if lines else None
+        if not header:
+            return None
+        query = header[1]
+        if len(query) > 160 or not normalize(query):
+            return None
+        stl = any(line.startswith("Standalone STL files · ") for line in lines[1:])
+        return query, stl
+
+    async def personal_search(self, message, query, stl=False):
+        key, state = self.new_live_search(message.from_user.id, query, stl)
+        response = None
+        if state.hits and state.readers:
+            text, markup = await self.unified_page(state, key, checking=True)
+            response = await message.answer(text, reply_markup=markup)
+        await self.load_initial_live_results(state)
         text, markup = await self.unified_page(state, key)
+        self.remember_live_view(key, state)
         if response is None:
             await message.answer(text, reply_markup=markup)
         else:
@@ -768,13 +811,24 @@ class UI:
             category, _, raw_page = requested.partition(":")
             state = self.live_views.get(key)
             page = int(raw_page) if raw_page.isascii() and raw_page.isdigit() else -1
-            if (not state or state.sender != event.from_user.id or state.expires < time.monotonic()
-                    or category not in {"all", "stl", "archives"} or not 0 <= page < 1000):
+            if (category not in {"all", "stl", "archives"} or not 0 <= page < 1000
+                    or (state and state.sender != event.from_user.id)):
                 await event.answer("This view expired. Run the search again.", show_alert=True)
                 return
-            await event.answer()
+            reloaded = not state or state.expires < time.monotonic()
+            if reloaded:
+                request = self.recover_live_query(event)
+                if request is None:
+                    await event.answer("This view expired. Run the search again.", show_alert=True)
+                    return
+                await event.answer("Reloading this search.")
+                key, state = self.new_live_search(event.from_user.id, *request, key=key)
+                await self.load_initial_live_results(state)
+            else:
+                self.remember_live_view(key, state)
+                await event.answer()
             notice = None
-            if action == "live_further" and state.can_fetch:
+            if not reloaded and action == "live_further" and state.can_fetch:
                 previous_count = len(state.hits)
                 if await self.fetch_live_hits(state):
                     state.further_rounds += 1
@@ -782,7 +836,10 @@ class UI:
                     notice = f"Added {added} more matches." if added else "No additional matches on the pages checked."
                 else:
                     notice = "No new Telegram pages were checked."
-            text, markup = await self.unified_page(state, key, category=category, page=page, notice=notice)
+            text, markup = await self.unified_page(
+                state, key, category=category, page=page, notice=notice, reloaded=reloaded,
+            )
+            self.remember_live_view(key, state)
             try:
                 await event.message.edit_text(text, reply_markup=markup)
             except TelegramBadRequest as error:

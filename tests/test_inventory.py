@@ -182,3 +182,41 @@ def test_inventory_uses_ready_reader_without_switching_basic_group_owner(tmp_pat
             readers["reader2"].scan.assert_awaited_once_with(chat, 1, backfill=True)
 
     asyncio.run(verify())
+
+
+def test_invalid_scan_does_not_stop_inventory(tmp_path, caplog):
+    async def verify():
+        db = Database(tmp_path / "scan.sqlite")
+        reader = SimpleNamespace(provider="Telegram", scan=AsyncMock(side_effect=[ValueError("private detail"), None]))
+        inventory = Inventory(db, {"primary": reader}, 120, {})
+        inventory.record("primary", channel(50, "first_models"))
+        inventory.record("primary", channel(51, "other_models"))
+
+        await inventory.scan_next()
+        await inventory.scan_next()
+
+        scans = db.read("SELECT chat,scan_error FROM inventory_scans ORDER BY chat")
+        assert [tuple(row) for row in scans] == [(50, "ValueError"), (51, None)]
+        assert "private detail" not in caplog.text
+
+    asyncio.run(verify())
+
+
+def test_invalid_refresh_reschedules_one_reader_and_refreshes_the_next(tmp_path, caplog):
+    async def verify():
+        db = Database(tmp_path / "refresh.sqlite")
+        readers = {
+            name: SimpleNamespace(provider=f"Telegram:{name}") for name in ("primary", "reader2")
+        }
+        inventory = Inventory(db, readers, 600, {})
+        inventory.refresh = AsyncMock(side_effect=[ValueError("private detail"), None])
+        inventory.scan_next = AsyncMock(side_effect=asyncio.CancelledError)
+
+        with pytest.raises(asyncio.CancelledError):
+            await inventory.run()
+
+        assert [call.args for call in inventory.refresh.await_args_list] == [("primary",), ("reader2",)]
+        assert time.monotonic() < inventory.inventory_due["primary"] < inventory.inventory_due["reader2"]
+        assert "private detail" not in caplog.text
+
+    asyncio.run(verify())

@@ -146,7 +146,7 @@ class Inventory:
                 except errors.FloodWaitError as exc:
                     due[chat_id] = now
                     self.record_scan(chat_id, type(exc).__name__)
-                except (errors.RPCError, TimeoutError, OSError, StorageFullError) as exc:
+                except (errors.RPCError, TimeoutError, OSError, StorageFullError, TypeError, ValueError) as exc:
                     LOG.warning("Inventory scan on reader %s failed: %s", reader, type(exc).__name__)
                     self.record_scan(chat_id, type(exc).__name__)
                     if type(exc).__name__ in MEMBERSHIP_LOST:
@@ -173,7 +173,7 @@ class Inventory:
                     await self.refresh(reader)
                 except errors.FloodWaitError as exc:
                     self.inventory_due[reader] = time.monotonic() + exc.seconds
-                except (errors.RPCError, TimeoutError, OSError, RuntimeError) as exc:
+                except (errors.RPCError, TimeoutError, OSError, RuntimeError, TypeError, ValueError) as exc:
                     LOG.warning("Inventory refresh on reader %s failed: %s", reader, type(exc).__name__)
                     self.inventory_due[reader] = time.monotonic() + min(self.interval_seconds, 300)
                 else:

@@ -18,6 +18,22 @@ from app.storage import StorageGuard
 from scripts.backup import backup
 
 
+def log_failure(level, stage, error):
+    location = "unknown location"
+    local = None
+    trace = error.__traceback__
+    while trace is not None:
+        frame = trace.tb_frame
+        module = frame.f_globals.get("__name__", "<unknown module>")
+        location = f"{module}.{frame.f_code.co_name}:{trace.tb_lineno}"
+        if module == "__main__" or module.startswith("app."):
+            local = location
+        trace = trace.tb_next
+    if local and local != location:
+        location += f" (from {local})"
+    logging.log(level, "%s failed: %s at %s", stage, type(error).__name__, location)
+
+
 async def maintenance(settings, db, storage):
     while True:
         try:
@@ -28,47 +44,60 @@ async def maintenance(settings, db, storage):
         await asyncio.sleep(3600)
 
 
-async def open_readers(settings, db):
-    readers = {}
+async def disconnect_reader(alias, client):
+    try:
+        await client.disconnect()
+    except Exception as exc:
+        log_failure(logging.WARNING, f"Telegram reader {alias} cleanup", exc)
+
+
+async def open_readers(settings, db, readers):
     seen = set()
     for alias, stem in (("primary", "indexer"), ("reader2", "reader2"), ("reader3", "reader3")):
         path = settings.session_dir / stem
         if not path.with_suffix(".session").is_file():
             continue
-        client = TelegramClient(str(path), settings.api_id, settings.api_hash.get_secret_value(),
-                                receive_updates=False, flood_sleep_threshold=0, request_retries=0)
-        client.session.save_entities = False
+        client = None
         try:
+            client = TelegramClient(str(path), settings.api_id, settings.api_hash.get_secret_value(),
+                                    receive_updates=False, flood_sleep_threshold=0, request_retries=0)
+            client.session.save_entities = False
             await asyncio.wait_for(client.connect(), 15)
             account = await asyncio.wait_for(client.get_me(), 15)
             if not account or account.bot or account.id in seen:
                 raise RuntimeError("Reader session is invalid or duplicated")
             if alias == "primary" and account.id != settings.owner_id:
                 raise RuntimeError("Primary reader does not match the existing owner")
+            reader = Telegram(client, db, settings.tg_delay, reader=alias)
+            reader.account_id = account.id
+            reader.account_label = f"@{account.username}" if account.username else (account.first_name or alias)
+            readers[alias] = reader
+            seen.add(account.id)
         except Exception as exc:
-            logging.warning("Telegram reader %s unavailable: %s", alias, type(exc).__name__)
-            await client.disconnect()
-            continue
-        readers[alias] = Telegram(client, db, settings.tg_delay, reader=alias)
-        readers[alias].account_id = account.id
-        readers[alias].account_label = f"@{account.username}" if account.username else (account.first_name or alias)
-        seen.add(account.id)
-    return readers
+            log_failure(logging.WARNING, f"Telegram reader {alias} startup", exc)
+        finally:
+            if client is not None and alias not in readers:
+                await disconnect_reader(alias, client)
 
 
 async def main():
     os.umask(0o077)
-    settings = Settings()
-    storage = StorageGuard(settings.data_dir, settings.session_dir, settings.backup_dir,
-                           limit_bytes=settings.storage_limit_bytes, reserve_bytes=settings.storage_reserve_bytes,
-                           backup_budget_bytes=settings.backup_budget_bytes)
-    db = Database(settings.data_dir / "index.sqlite", storage=storage)
-    bot = Bot(settings.bot_token.get_secret_value())
+    stage = "Configuration"
+    db = bot = None
     readers = {}
     heartbeat = Path("/tmp/telegram-file-search.heartbeat")
     try:
-        readers = await open_readers(settings, db)
+        settings = Settings()
+        stage = "Storage startup"
+        storage = StorageGuard(settings.data_dir, settings.session_dir, settings.backup_dir,
+                               limit_bytes=settings.storage_limit_bytes, reserve_bytes=settings.storage_reserve_bytes,
+                               backup_budget_bytes=settings.backup_budget_bytes)
+        db = Database(settings.data_dir / "index.sqlite", storage=storage)
+        stage = "Telegram reader startup"
+        await open_readers(settings, db, readers)
         db.hide_disconnected_private_readers(readers)
+        stage = "Telegram bot startup"
+        bot = Bot(settings.bot_token.get_secret_value())
         await bot.get_me()
         ui = UI(bot, db, settings)
         dispatcher = Dispatcher()
@@ -89,28 +118,54 @@ async def main():
                 heartbeat.write_text(str(time.time()))
                 await asyncio.sleep(10)
 
-        tasks = [asyncio.create_task(task) for task in (
-            ui.jobs.run(), maintenance(settings, db, storage), ui.jobs.schedule_watches(),
-            ui.inventory.run(), pulse(),
-            dispatcher.start_polling(bot, allowed_updates=["message", "callback_query"],
-                                     handle_as_tasks=False, close_bot_session=False),
+        tasks = [asyncio.create_task(task, name=name) for name, task in (
+            ("Search jobs", ui.jobs.run()),
+            ("Index maintenance", maintenance(settings, db, storage)),
+            ("Saved search scheduler", ui.jobs.schedule_watches()),
+            ("Telegram inventory", ui.inventory.run()),
+            ("Heartbeat", pulse()),
+            ("Telegram bot polling", dispatcher.start_polling(
+                bot, allowed_updates=["message", "callback_query"],
+                handle_as_tasks=False, close_bot_session=False,
+            )),
         )]
+        polling = tasks[-1]
         try:
+            stage = "Worker supervision"
             finished, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in finished:
+                stage = task.get_name()
                 task.result()
-                if task is not tasks[-1]:
+                if task is not polling:
                     raise RuntimeError("Background task stopped unexpectedly")
         finally:
-            for task in tasks:
+            for task in tasks[:-1]:
                 task.cancel()
+            if not polling.done():
+                try:
+                    # Let aiogram cancel its own polling task before closing the session.
+                    await asyncio.wait_for(dispatcher.stop_polling(), timeout=5)
+                except (RuntimeError, TimeoutError) as exc:
+                    log_failure(logging.WARNING, "Telegram bot polling cleanup", exc)
+                finally:
+                    polling.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+    except Exception as exc:
+        log_failure(logging.ERROR, stage, exc)
+        return 1
     finally:
-        heartbeat.unlink(missing_ok=True)
-        await bot.session.close()
-        for reader in readers.values():
-            await reader.client.disconnect()
-        db.conn.close()
+        try:
+            heartbeat.unlink(missing_ok=True)
+        except OSError as exc:
+            log_failure(logging.WARNING, "Heartbeat cleanup", exc)
+        try:
+            if bot is not None:
+                await bot.session.close()
+        finally:
+            for alias, reader in readers.items():
+                await disconnect_reader(alias, reader.client)
+            if db is not None:
+                db.conn.close()
 
 
 if __name__ == "__main__":
@@ -119,7 +174,7 @@ if __name__ == "__main__":
     logging.getLogger("aiogram").setLevel(logging.CRITICAL)
     logging.getLogger("telethon").setLevel(logging.CRITICAL)
     try:
-        asyncio.run(main())
+        raise SystemExit(asyncio.run(main()))
     except Exception as exc:
-        logging.error("Startup or runtime failed: %s", type(exc).__name__)
+        log_failure(logging.ERROR, "SearchBot shutdown", exc)
         raise SystemExit(1) from None
