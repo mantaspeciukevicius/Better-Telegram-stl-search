@@ -1,0 +1,9 @@
+**
+!requirements.txt
+!app/
+!app/**
+!scripts/
+!scripts/backup.py
+!scripts/login.py
+!scripts/probe.py
+!scripts/browser_setup.py

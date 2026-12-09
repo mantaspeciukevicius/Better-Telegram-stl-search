@@ -1,0 +1,31 @@
+name: telegram-file-search
+services:
+  bot:
+    build: .
+    image: telegram-file-search:local
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    env_file: .env
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    volumes:
+      - ./data:/app/data
+      - ./sessions:/app/sessions
+      - ./backups:/app/backups
+      - ./config:/app/config:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import time; from pathlib import Path; assert time.time()-float(Path('/tmp/telegram-file-search.heartbeat').read_text()) < 40"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"

@@ -1,0 +1,12 @@
+categories:
+  - [tinylegends, tiny legends]
+  - [stl, 3d printing, 3d modeli, 3d pechat, Druk 3D, Modele 3D, 3D Druck, Impresión 3D]
+  - [historical miniatures, tabletop miniatures, Warhammer miniatures, Miniatyury, figurki, Miniaturen, miniaturas]
+  - [wargaming terrain, tabletop terrain, Gelände, terreno para wargames]
+  - [fpv tpu mount, fpv, tpu mounts, drony fpv]
+  - [functional prints, cad models, modele CAD, modelos CAD]
+public_sources:
+  - username: printww
+    terms: [stl, 3d printing, 3d pechat, Druk 3D, 3D Druck, Impresión 3D, functional prints]
+  - username: miniaturesterrain
+    terms: [stl, miniatures, terrain, miniatyury, figurki, Miniaturen, miniaturas]
