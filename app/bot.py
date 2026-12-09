@@ -23,6 +23,7 @@ PRIVATE_POST_LINK = re.compile(r"https://t\.me/c/(\d+)/(\d+)(?:[/?].*)?$")
 BASIC_POST_LINK = re.compile(r"tg://openmessage\?chat_id=(\d+)&message_id=\d+$")
 LIVE_FURTHER_LIMIT = 5
 LIVE_VIEW_IDLE_SECONDS = 15 * 60
+LIVE_VIEW_REPLAY_SECONDS = 15
 LIVE_CARD_HEADER = re.compile(r"(.+) · (?:[0-9]+/[0-9]+ accounts searched|Your Telegram groups) · Live \+ index")
 
 
@@ -353,7 +354,9 @@ class UI:
             return link.removeprefix("https://t.me/").partition("/")[0].casefold() in blocked_names
         return False
 
-    async def fetch_live_hits(self, state, *, initial=False, context_only=False):
+    async def fetch_live_hits(self, state, *, initial=False, context_only=False, include_context=True, timeout=20):
+        check_context = not initial and include_context
+
         async def search(alias, reader):
             pending = state.pending[alias]
             continuation = []
@@ -361,7 +364,7 @@ class UI:
             searched = False
             failure = None
             try:
-                async with asyncio.timeout(20):
+                async with asyncio.timeout(timeout):
                     page_count = len(pending) if initial else min(1, len(pending))
                     for _ in range(0 if context_only else page_count):
                         term, cursor = pending[0]
@@ -375,7 +378,7 @@ class UI:
                             continuation.append((term, next_cursor))
                         matches.extend(hits)
                         searched = True
-                    if not initial and alias in state.context_pending:
+                    if check_context and alias in state.context_pending:
                         matches.extend(await reader.context_files(state.query))
                         state.context_pending.discard(alias)
                         searched = True
@@ -390,7 +393,7 @@ class UI:
             return alias, reader, matches, searched, failure
 
         aliases = [alias for alias in state.readers
-                   if (not context_only and state.pending[alias]) or (not initial and alias in state.context_pending)]
+                   if (not context_only and state.pending[alias]) or (check_context and alias in state.context_pending)]
         responses = await asyncio.gather(*(search(alias, state.readers[alias]) for alias in aliases))
         variants = query_variants(state.query)
         _, requested_extension = split_query(state.query)
@@ -519,11 +522,25 @@ class UI:
         if len(self.live_views) > 40:
             self.live_views.popitem(last=False)
 
-    async def load_initial_live_results(self, state):
+    async def load_initial_live_results(self, state, *, include_context=True):
         if state.readers:
             await self.fetch_live_hits(state, initial=True)
-            if not state.hits and state.context_pending:
+            if include_context and not state.hits and state.context_pending:
                 await self.fetch_live_hits(state, context_only=True)
+
+    async def reload_live_results(self, state, category, page):
+        await self.load_initial_live_results(state, include_context=False)
+        if not page:
+            return
+        deadline = time.monotonic() + LIVE_VIEW_REPLAY_SECONDS
+        while state.can_fetch and any(state.pending.values()) and not state.failures:
+            remaining = deadline - time.monotonic()
+            entries = self.live_entries(self.unified_entries(state), category)
+            if remaining <= 0 or len(entries) > page * 10:
+                break
+            if not await self.fetch_live_hits(state, include_context=False, timeout=remaining):
+                break
+            state.further_rounds += 1
 
     def recover_live_query(self, event):
         # A visible card can be rebuilt after a restart without saving private
@@ -823,7 +840,7 @@ class UI:
                     return
                 await event.answer("Reloading this search.")
                 key, state = self.new_live_search(event.from_user.id, *request, key=key)
-                await self.load_initial_live_results(state)
+                await self.reload_live_results(state, category, page)
             else:
                 self.remember_live_view(key, state)
                 await event.answer()

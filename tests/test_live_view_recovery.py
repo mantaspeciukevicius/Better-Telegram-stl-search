@@ -9,10 +9,10 @@ from app.bot import UI
 from app.database import Database
 
 
-def build_ui(tmp_path):
+def build_ui(tmp_path, *, count=14):
     hits = []
-    for post in range(1, 15):
-        extension = "stl" if post < 14 else "zip"
+    for post in range(1, count + 1):
+        extension = "stl" if post < count else "zip"
         row = (post, f"https://t.me/example/{post}", f"crew-{post}.{extension}",
                extension, "application/octet-stream", post, "", "2026-12-01")
         hits.append((row, "Example group"))
@@ -24,13 +24,17 @@ def build_ui(tmp_path):
     return ui, reader.personal_files_page
 
 
+def more_results_button(rendered):
+    return next(button for row in rendered.kwargs["reply_markup"].inline_keyboard
+                for button in row if button.text == "More results")
+
+
 async def more_results_event(ui, *, stl=False):
     requester = SimpleNamespace(id=7)
     command = SimpleNamespace(from_user=requester, answer=AsyncMock())
     await ui.personal_search(command, "crew", stl=stl)
     rendered = command.answer.call_args
-    more = next(button for row in rendered.kwargs["reply_markup"].inline_keyboard
-                for button in row if button.text == "More results")
+    more = more_results_button(rendered)
     card = SimpleNamespace(chat=SimpleNamespace(id=7, type="private"),
                            from_user=SimpleNamespace(id=99, is_bot=True),
                            message_id=42, text=rendered.args[0],
@@ -82,21 +86,94 @@ def test_paging_reloads_same_search_in_place_after_restart(tmp_path, stl):
     asyncio.run(verify())
 
 
-def test_paging_explains_when_requested_page_cannot_be_reloaded(tmp_path):
+def test_paging_restores_a_deeper_page_with_document_continuations(tmp_path):
+    async def verify():
+        ui, search = build_ui(tmp_path, count=37)
+        context_search = AsyncMock(return_value=[])
+        ui.inventory.readers["primary"].context_files = context_search
+        event = await more_results_event(ui)
+        for _ in range(2):
+            await ui.callback(event)
+            rendered = event.message.edit_text.await_args
+            event.message.text = rendered.args[0]
+            event.data = more_results_button(rendered).callback_data
+        assert "Results 21–30 of 37 collected" in event.message.text
+        hits = search.return_value[0]
+        first_cursor, second_cursor, remaining_cursor = object(), object(), object()
+        search.side_effect = [(hits[:11], first_cursor), (hits[11:22], second_cursor),
+                              (hits[22:33], remaining_cursor)]
+        ui.live_views.clear()
+
+        await ui.callback(event)
+
+        rendered = event.message.edit_text.await_args.args[0]
+        assert "Reloaded this search. Result order may have changed." in rendered
+        assert "Results 31–33 of 33 collected" in rendered
+        assert "The requested page is no longer available." not in rendered
+        expected = [call("crew", None), call("crew", None), call("crew", first_cursor),
+                    call("crew", second_cursor)]
+        assert search.await_args_list == expected
+        context_search.assert_not_awaited()
+
+        await ui.callback(event)
+
+        assert "Results 31–33 of 33 collected" in event.message.edit_text.await_args.args[0]
+        assert search.await_args_list == expected
+        context_search.assert_not_awaited()
+
+    asyncio.run(verify())
+
+
+def test_paging_limits_replay_without_automatically_searching_context(tmp_path):
     async def verify():
         ui, search = build_ui(tmp_path)
         event = await more_results_event(ui)
-        hit = search.return_value[0][0]
-        search.return_value = ([hit], object())
+        context_search = AsyncMock(return_value=[])
+        ui.inventory.readers["primary"].context_files = context_search
+        hits = search.return_value[0]
+        cursors = [object() for _ in range(6)]
+        responses = [([], cursors[0])]
+        responses.extend(([hit], cursor) for hit, cursor in zip(hits, cursors[1:]))
+        search.side_effect = responses
+        ui.live_views.clear()
+
+        await ui.callback(event)
+
+        rendered = event.message.edit_text.await_args.args[0]
+        assert "Results 1–5 of 5 collected" in rendered
+        assert "The requested page is no longer available." in rendered
+        assert "Tap Search further to check for more matches." not in rendered
+        expected = [call("crew", None), call("crew", None)]
+        expected.extend(call("crew", cursor) for cursor in cursors[:-1])
+        assert search.await_args_list == expected
+        context_search.assert_not_awaited()
+
+    asyncio.run(verify())
+
+
+@pytest.mark.parametrize("reader_failed", [False, True])
+def test_paging_explains_when_requested_page_cannot_be_reloaded(tmp_path, reader_failed):
+    async def verify():
+        ui, search = build_ui(tmp_path)
+        event = await more_results_event(ui)
+        hit = search.return_value[0][:1]
+        cursor = object()
+        if reader_failed:
+            search.side_effect = [(hit, cursor), OSError("reader unavailable")]
+        else:
+            search.return_value = (hit, None)
         ui.live_views.clear()
 
         await ui.callback(event)
 
         rendered = event.message.edit_text.await_args.args[0]
         assert "The requested page is no longer available." in rendered
-        assert "Tap Search further to check for more matches." in rendered
+        assert ("Tap Search further to check for more matches." in rendered) == reader_failed
         assert "Results 1–1 of 1 collected" in rendered
-        assert search.await_count == 2
+        expected = [call("crew", None), call("crew", None)]
+        if reader_failed:
+            expected.append(call("crew", cursor))
+        assert search.await_args_list == expected
 
     asyncio.run(verify())
 
