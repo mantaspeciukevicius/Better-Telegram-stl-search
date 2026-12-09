@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from telethon import types
+from telethon import functions, types, utils
 
 from app.database import Database
 from app.discovery.telegram import Telegram, source_id
@@ -127,8 +127,11 @@ def test_dialogue_inventory_uses_metadata_cursor_and_disables_session_entity_sto
             return types.Dialog(peer, 15, 0, 0, 0, 0, 0, 0, types.PeerNotifySettings())
 
         public_dialog = dialog(types.PeerChannel(50))
+        public_dialog.pinned = True
         user_dialog = dialog(types.PeerUser(1))
-        first = types.messages.DialogsSlice(102, [public_dialog] * 98 + [dialog(types.PeerChannel(51)), user_dialog],
+        outside_dialog = dialog(types.PeerChannel(51))
+        outside_dialog.pinned = True
+        first = types.messages.DialogsSlice(102, [public_dialog] * 98 + [outside_dialog, user_dialog],
                                             [types.Message(15, types.PeerUser(1), date=NOW)], chats[:2], [user])
         second = types.messages.Dialogs([dialog(types.PeerChat(70))], [], chats[2:], [])
         responses = iter((first, second))
@@ -142,9 +145,89 @@ def test_dialogue_inventory_uses_metadata_cursor_and_disables_session_entity_sto
         reader = Telegram(client, db, 0)
         found = {source_id(chat) async for chat in reader.dialogues()}
         assert found == {50, -70}
+        assert reader.pinned_chat_ids == (utils.get_peer_id(chats[0]),)
         next_request = client.await_args.args[0]
         assert (next_request.offset_id, next_request.offset_date, next_request.exclude_pinned) == (15, NOW, True)
         assert client.session.save_entities
+
+    asyncio.run(verify())
+
+
+def test_live_priorities_use_only_current_reader_memberships_without_indexing_private_chats(tmp_path):
+    async def verify():
+        db = Database(tmp_path / "live-priorities.sqlite")
+        selected = basic_group(70, "Private models")
+        marked = basic_group(71, "Marked private")
+        public_chat = channel(50, "test_models")
+        pinned = channel(51, None, title="Pinned private forum")
+        pinned.forum = True
+        other = channel(52, None, title="Unpinned private forum")
+        other.forum = True
+        left = basic_group(73, "Left")
+        left.left = True
+        ambiguous = [basic_group(74, "Copies"), basic_group(75, "Copies")]
+        visible = {"primary": [selected, marked, public_chat, pinned, other, left, *ambiguous],
+                   "reader2": [public_chat, other]}
+
+        def reader(alias, pins):
+            async def dialogues(_lock):
+                for chat in visible[alias]:
+                    yield chat
+            return SimpleNamespace(dialogues=dialogues, pinned_chat_ids=pins)
+
+        inventory = Inventory(
+            db, {"primary": reader("primary", [utils.get_peer_id(pinned)]), "reader2": reader("reader2", [])},
+            120, {}, live_priority_chats=("Private MODELS", "@TEST_MODELS", "-71", "Left", "Copies"),
+        )
+        await inventory.refresh("primary")
+        await inventory.refresh("reader2")
+        assert inventory.live_priority_sources("primary") == [(0, selected), (1, public_chat), (2, marked), (5, pinned)]
+        assert inventory.live_priority_sources("reader2") == [(1, public_chat)]
+        assert [row["id"] for row in db.read("SELECT id FROM sources")] == [50]
+        assert not db.read("SELECT 1 FROM private_grants")
+
+        db.write("INSERT INTO blocked_sources(chat,username) VALUES(?,?)", (utils.get_peer_id(pinned), ""))
+        assert inventory.live_priority_sources("primary") == [(0, selected), (1, public_chat), (2, marked)]
+        visible["primary"].remove(marked)
+        await inventory.refresh("primary")
+        assert inventory.live_priority_sources("primary") == [(0, selected), (1, public_chat)]
+
+    asyncio.run(verify())
+
+
+@pytest.mark.parametrize("kind", ["basic", "forum"])
+def test_joined_file_search_keeps_only_requested_chat_documents_in_memory(tmp_path, kind):
+    async def verify():
+        db = Database(tmp_path / "scoped-search.sqlite")
+        if kind == "basic":
+            chat = basic_group(70, "Private group")
+            peer = types.PeerChat(70)
+            link = "tg://openmessage?chat_id=70&message_id=8"
+        else:
+            chat = channel(70, None, title="Private forum")
+            chat.forum = True
+            peer = types.PeerChannel(70)
+            link = "https://t.me/c/70/8"
+        reader = Telegram(None, db, 1)
+        reader.call = AsyncMock(return_value=SimpleNamespace(messages=[
+            document(peer, 8), document(types.PeerChannel(75), 9), types.MessageEmpty(id=10, peer_id=peer),
+        ]))
+
+        assert await reader.joined_files(chat, "widget") == [
+            ((8, link, "widget.stl", "stl", "application/octet-stream", 123,
+              "Owner's unrelated caption", NOW.isoformat()), chat.title),
+        ]
+        request = reader.call.await_args.args[0]
+        assert isinstance(request, functions.messages.SearchRequest)
+        assert request.peer == utils.get_input_peer(chat)
+        assert request.q == "widget" and request.top_msg_id is None
+        assert isinstance(request.filter, types.InputMessagesFilterDocument)
+        assert reader.call.await_args.kwargs == {"cache_entities": False}
+        assert not db.read("SELECT 1 FROM sources")
+        assert not db.read("SELECT 1 FROM documents")
+        chat.left = True
+        assert not await reader.joined_files(chat, "widget")
+        reader.call.assert_awaited_once()
 
     asyncio.run(verify())
 

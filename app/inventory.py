@@ -4,7 +4,7 @@ import time
 
 from telethon import errors, types, utils
 
-from app.discovery.telegram import public, source_id
+from app.discovery.telegram import joined, public, source_id
 from app.storage import StorageFullError
 
 
@@ -14,7 +14,7 @@ MEMBERSHIP_LOST = {"ChannelPrivateError", "ChatIdInvalidError", "UserNotParticip
 
 class Inventory:
     def __init__(self, db, readers, interval_seconds, allowed_private, *, network_lock=None,
-                 storage=None, scan_interval_seconds=10):
+                 storage=None, scan_interval_seconds=10, live_priority_chats=()):
         self.db = db
         self.readers = readers
         self.interval_seconds = interval_seconds
@@ -23,6 +23,9 @@ class Inventory:
         self.can_write = storage if storage is not None else lambda: True
         self.scan_interval = scan_interval_seconds
         self.sources = {name: {} for name in readers}
+        self.live_priority_chats = tuple(dict.fromkeys(value.strip().casefold() for value in live_priority_chats
+                                                      if value.strip()))
+        self._live_sources = {}
         self.refresh_lock = {name: asyncio.Lock() for name in readers}
         self.inventory_due = dict.fromkeys(readers, 0)
         self.recent_due = {}
@@ -34,9 +37,31 @@ class Inventory:
 
     def is_blocked(self, chat):
         return bool(self.db.read(
-            "SELECT 1 FROM blocked_sources WHERE chat=? OR (username<>'' AND username=?)",
-            (source_id(chat), getattr(chat, "username", None)),
+            "SELECT 1 FROM blocked_sources WHERE chat IN (?,?) OR (username<>'' AND username=?)",
+            (source_id(chat), utils.get_peer_id(chat), getattr(chat, "username", None)),
         ))
+
+    def select_live_priority_sources(self, chats, pinned):
+        lookup = {}
+        for peer, chat in chats.items():
+            keys = {str(peer), chat.title.casefold()}
+            if username := getattr(chat, "username", None):
+                keys.add(f"@{username.casefold()}")
+            for key in keys:
+                lookup.setdefault(key, []).append(peer)
+        selected = {}
+        for priority, key in enumerate(self.live_priority_chats):
+            peers = lookup.get(key, [])
+            if len(peers) == 1:
+                selected.setdefault(peers[0], priority)
+        for position, peer in enumerate(pinned, start=len(self.live_priority_chats)):
+            if peer in chats and getattr(chats[peer], "forum", False):
+                selected.setdefault(peer, position)
+        return [(priority, chats[peer]) for peer, priority in selected.items()]
+
+    def live_priority_sources(self, reader):
+        return [(priority, chat) for priority, chat in self._live_sources.get(reader, ())
+                if not self.is_blocked(chat)]
 
     def record(self, reader, chat):
         kind = "group" if isinstance(chat, types.Chat) or chat.megagroup else "channel"
@@ -49,12 +74,21 @@ class Inventory:
     async def refresh(self, reader):
         async with self.refresh_lock[reader]:
             seen = set()
-            async for chat in self.readers[reader].dialogues(self.network_lock):
-                if self.is_allowed(reader, chat) and not self.is_blocked(chat):
+            candidates = {}
+            account = self.readers[reader]
+            async for chat in account.dialogues(self.network_lock):
+                if not joined(chat) or self.is_blocked(chat):
+                    continue
+                if self.live_priority_chats or getattr(chat, "forum", False):
+                    candidates[utils.get_peer_id(chat)] = chat
+                if self.is_allowed(reader, chat):
                     self.record(reader, chat)
                     seen.add(source_id(chat))
             self.db.finish_inventory(reader, seen)
             self.sources[reader] = {chat_id: self.sources[reader][chat_id] for chat_id in seen}
+            self._live_sources[reader] = self.select_live_priority_sources(
+                candidates, getattr(account, "pinned_chat_ids", ()),
+            )
 
     async def allow(self, reader, title_or_id):
         if reader not in self.readers:

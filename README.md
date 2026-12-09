@@ -17,6 +17,8 @@ Search shows indexed hits while it checks Telegram, then merges both in the same
 
 After a restart or idle timeout, paging reloads the search in the same message and opens the requested page if it is still available. Live results can change when reloaded.
 
+Live search also checks up to three joined groups directly. Set `LIVE_PRIORITY_CHATS` in the deployment’s `.env` to a JSON list of exact chat titles, @usernames, or marked Telegram chat IDs. Pinned forum groups fill any remaining slots. Each group is queried through a reader that belongs to it. These direct results stay out of the index.
+
 Live search can match a generic filename through text in the same Telegram album or an explicit same-chat reply. It checks linked posts after an empty search or when you tap **Search further**. It checks a bounded window of messages in the source chat, can follow a reply to its exact parent, and checks one page of same-chat supergroup replies when Telegram provides thread metadata. Results are labeled **Album caption** or **Linked reply** when that text is the match. The button opens the attachment's post.
 
 Search ranks strong filename matches first and can try alternate names, such as Death Korps or Trench Infantry for Krieg. The owner can search the approved private index alongside public history and live results. The secondary bot user gets the public index and live results from their own Telegram account.

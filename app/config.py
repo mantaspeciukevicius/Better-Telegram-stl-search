@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     api_hash: SecretStr
     owner_id: int = Field(gt=0)
     public_search_user_id: int = Field(default=0, ge=0)
+    live_priority_chats: list[str] = Field(default_factory=list, max_length=12)
     data_dir: Path = Path("data")
     session_dir: Path = Path("sessions")
     backup_dir: Path = Path("backups")

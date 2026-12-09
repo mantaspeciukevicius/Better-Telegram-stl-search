@@ -117,6 +117,7 @@ class Telegram:
         self._search_identity = object()
         self._live_channels = OrderedDict()
         self._live_channels_lock = Lock()
+        self.pinned_chat_ids = ()
 
     async def call(self, request, *, cache_entities=True):
         async with self.request_lock:
@@ -354,6 +355,7 @@ class Telegram:
         """List joined chat entities, ignoring bundled message text and user data."""
         offset_date, offset_id, offset_peer = None, 0, types.InputPeerEmpty()
         seen_offsets = set()
+        pins = {}
         while True:
             async with network_lock if network_lock is not None else nullcontext():
                 result = await self.call(functions.messages.GetDialogsRequest(
@@ -365,10 +367,14 @@ class Telegram:
             for dialog in result.dialogs:
                 if not isinstance(dialog, types.Dialog):
                     continue
-                chat = entities.get(utils.get_peer_id(dialog.peer))
+                peer_id = utils.get_peer_id(dialog.peer)
+                chat = entities.get(peer_id)
                 if joined(chat):
+                    if dialog.pinned:
+                        pins[peer_id] = None
                     yield chat
             if not isinstance(result, types.messages.DialogsSlice) or len(result.dialogs) < 100:
+                self.pinned_chat_ids = tuple(pins)
                 return
             entities.update((user.id, user) for user in result.users)
             # Only the last dialog's timestamp and message ID are used to paginate.
@@ -411,17 +417,30 @@ class Telegram:
         details = await self.call(functions.channels.GetFullChannelRequest(utils.get_input_channel(chat)))
         return [name.lower() for name in REFERENCE.findall(details.full_chat.about or "")[:8]]
 
-    async def find_documents(self, chat, queries):
+    async def _search_chat_documents(self, chat, query, *, cache_entities):
         peer_id = utils.get_peer_id(chat)
+        result = await self.call(functions.messages.SearchRequest(
+            peer=utils.get_input_peer(chat), q=query, filter=types.InputMessagesFilterDocument(),
+            min_date=None, max_date=None, offset_id=0, add_offset=0, limit=30, max_id=0, min_id=0, hash=0,
+        ), cache_entities=cache_entities)
+        return [message for message in getattr(result, "messages", [])
+                if isinstance(message, types.Message) and message.peer_id is not None
+                and utils.get_peer_id(message.peer_id) == peer_id]
+
+    async def joined_files(self, chat, query):
+        """Check one known peer for this reader without adding it to the index."""
+        if not joined(chat):
+            return []
+        messages = await self._search_chat_documents(chat, query, cache_entities=False)
+        self._remember_live_channels((chat,))
+        return [((*row[:6], message.message or "", row[7]), chat.title)
+                for message in messages if (row := attachment(chat, message, basic_group_link=True))]
+
+    async def find_documents(self, chat, queries):
         added = 0
         for query in queries:
-            response = await self.call(functions.messages.SearchRequest(
-                peer=utils.get_input_peer(chat), q=query, filter=types.InputMessagesFilterDocument(),
-                min_date=None, max_date=None, offset_id=0, add_offset=0, limit=30, max_id=0, min_id=0, hash=0,
-            ), cache_entities=public(chat))
-            documents = [document for message in getattr(response, "messages", [])
-                         if isinstance(message, types.Message) and utils.get_peer_id(message.peer_id) == peer_id
-                         and (document := attachment(chat, message))]
+            messages = await self._search_chat_documents(chat, query, cache_entities=public(chat))
+            documents = [document for message in messages if (document := attachment(chat, message))]
             added += self.db.store_page(source_id(chat), documents)
         return added
 

@@ -10,7 +10,10 @@ from aiogram import BaseMiddleware, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telethon.errors import FloodWaitError, RPCError
+from telethon.errors import (
+    ChannelInvalidError, ChannelPrivateError, ChatIdInvalidError, FloodWaitError,
+    PeerIdInvalidError, RPCError, UserNotParticipantError,
+)
 from telethon import utils
 from telethon.tl import types
 
@@ -22,6 +25,7 @@ SCOPES = {"joined": "Joined", "unjoined": "Unjoined", "both": "Both", "private":
 PRIVATE_POST_LINK = re.compile(r"https://t\.me/c/(\d+)/(\d+)(?:[/?].*)?$")
 BASIC_POST_LINK = re.compile(r"tg://openmessage\?chat_id=(\d+)&message_id=\d+$")
 LIVE_FURTHER_LIMIT = 5
+LIVE_PRIORITY_LIMIT = 3
 LIVE_VIEW_IDLE_SECONDS = 15 * 60
 LIVE_VIEW_REPLAY_SECONDS = 15
 LIVE_CARD_HEADER = re.compile(r"(.+) · (?:[0-9]+/[0-9]+ accounts searched|Your Telegram groups) · Live \+ index")
@@ -67,11 +71,16 @@ class UnifiedSearch:
     checked_posts: set = field(default_factory=set)
     verified_posts: set = field(default_factory=set)
     context_pending: set = field(default_factory=set)
+    priority_pending: dict = field(default_factory=dict)
+    priority_total: int = 0
+    priority_checked: int = 0
     further_rounds: int = 0
 
     @property
     def can_fetch(self):
-        return self.further_rounds < LIVE_FURTHER_LIMIT and (any(self.pending.values()) or bool(self.context_pending))
+        return self.further_rounds < LIVE_FURTHER_LIMIT and (
+            any(self.pending.values()) or bool(self.context_pending) or any(self.priority_pending.values())
+        )
 
 HELP = """Private Telegram File Search
 
@@ -356,15 +365,28 @@ class UI:
 
     async def fetch_live_hits(self, state, *, initial=False, context_only=False, include_context=True, timeout=20):
         check_context = not initial and include_context
+        group_query, _ = split_query(state.query)
 
         async def search(alias, reader):
             pending = state.pending[alias]
+            groups = state.priority_pending.get(alias, [])
             continuation = []
             matches = []
             searched = False
             failure = None
             try:
                 async with asyncio.timeout(timeout):
+                    while not context_only and groups:
+                        try:
+                            hits = await reader.joined_files(groups[0], group_query or state.query)
+                        except (ChannelInvalidError, ChannelPrivateError, ChatIdInvalidError,
+                                PeerIdInvalidError, UserNotParticipantError):
+                            groups.pop(0)
+                        else:
+                            groups.pop(0)
+                            matches.extend(hits)
+                            state.priority_checked += 1
+                            searched = True
                     page_count = len(pending) if initial else min(1, len(pending))
                     for _ in range(0 if context_only else page_count):
                         term, cursor = pending[0]
@@ -393,7 +415,8 @@ class UI:
             return alias, reader, matches, searched, failure
 
         aliases = [alias for alias in state.readers
-                   if (not context_only and state.pending[alias]) or (check_context and alias in state.context_pending)]
+                   if (not context_only and (state.pending[alias] or state.priority_pending.get(alias)))
+                   or (check_context and alias in state.context_pending)]
         responses = await asyncio.gather(*(search(alias, state.readers[alias]) for alias in aliases))
         variants = query_variants(state.query)
         _, requested_extension = split_query(state.query)
@@ -466,6 +489,8 @@ class UI:
         else:
             scope = "Your Telegram groups"
         header = [f"{clip(state.query, 160)} · {scope} · Live + index", *state.failures.values()]
+        if state.priority_total:
+            header.append(f"Direct group search · {state.priority_checked}/{state.priority_total} checked")
         if checking:
             header.append("Checking Telegram for more matches.")
         elif state.further_rounds >= LIVE_FURTHER_LIMIT:
@@ -501,6 +526,24 @@ class UI:
         return self.live_page(header, entries, key, separate_categories, category, page,
                               can_fetch=state.can_fetch and not checking)
 
+    def priority_live_groups(self, sender, readers):
+        lookup = getattr(self.inventory, "live_priority_sources", None)
+        if lookup is None:
+            return {}
+        aliases = sorted(readers, key=lambda alias: readers[alias].account_id != sender)
+        candidates = [(priority, alias, chat) for alias in aliases for priority, chat in lookup(alias)]
+        selected = {}
+        seen = set()
+        for _, alias, chat in sorted(candidates, key=lambda item: item[0]):
+            peer = utils.get_peer_id(chat)
+            if peer in seen:
+                continue
+            seen.add(peer)
+            selected.setdefault(alias, []).append(chat)
+            if len(seen) == LIVE_PRIORITY_LIMIT:
+                break
+        return selected
+
     def new_live_search(self, sender, query, stl, *, key=None):
         owner = sender == getattr(self.settings, "owner_id", None)
         connected = self.inventory.readers if self.inventory else {}
@@ -511,6 +554,8 @@ class UI:
                               {alias: [(term, None) for term in terms] for alias in readers},
                               time.monotonic() + LIVE_VIEW_IDLE_SECONDS)
         state.context_pending = {alias for alias, reader in readers.items() if hasattr(reader, "context_files")}
+        state.priority_pending = self.priority_live_groups(sender, readers)
+        state.priority_total = sum(map(len, state.priority_pending.values()))
         self.merge_hits(state, self.indexed_search_hits(state), reorder=True)
         self.remember_live_view(key, state)
         return key, state
