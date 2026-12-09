@@ -6,11 +6,11 @@ A self-hosted Telegram bot that combines live searches from multiple accounts wi
 
 | Command | What it searches |
 | --- | --- |
-| `/search Renault FT17` | Indexed history and live Telegram results from joined groups and channels. The owner searches across all connected reader accounts. |
-| `/stl Renault FT17` | Combined search for standalone STL files and matching archives, with a filter for each. |
-| `/search both Renault FT17` | The local public index. Use `joined` or `unjoined` to narrow by recorded membership. |
-| `/search private Renault FT17` | The local index of private groups the owner explicitly approved. |
-| `/deepsearch Renault FT17` | A bounded discovery and indexing job that can use another eligible reader during a cooldown. |
+| `/search scale model` | Indexed history and live Telegram results from joined groups and channels. The owner searches across all connected reader accounts. |
+| `/stl scale model` | Combined search for standalone STL files and matching archives, with a filter for each. |
+| `/search both scale model` | The local public index. Use `joined` or `unjoined` to narrow by recorded membership. |
+| `/search private scale model` | The local index of private groups the owner explicitly approved. |
+| `/deepsearch scale model` | A bounded discovery and indexing job that can use another eligible reader during a cooldown. |
 | `/channels 3D models` | Discover and sample public sources. |
 
 Search shows indexed hits while it checks Telegram, then merges both in the same message. **More results** pages through collected matches. **Search further** fetches additional Telegram pages for available readers, up to five fetch rounds per search. **All results** shows both file types. **STL files** shows standalone `.stl` attachments. **Archives** shows matching ZIP, RAR, and 7z bundles, which may contain models, variants, or supported files. SearchBot does not inspect the contents of archives.
