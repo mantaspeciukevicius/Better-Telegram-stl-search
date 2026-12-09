@@ -14,7 +14,7 @@ from telethon.errors import FloodWaitError, RPCError
 from telethon import utils
 from telethon.tl import types
 
-from app.discovery.telegram import USERNAME, basic_group_post_link
+from app.discovery.telegram import USERNAME, ContextFloodWait, basic_group_post_link
 from app.jobs import DEEP_MODES
 from app.search import ARCHIVES, CAPTION_MATCHES, live_query_terms, live_rank, normalize, query_variants, split_query
 
@@ -378,6 +378,9 @@ class UI:
                         state.context_pending.discard(alias)
                         searched = True
             except FloodWaitError as error:
+                if isinstance(error, ContextFloodWait):
+                    matches.extend(error.hits)
+                    searched = True
                 failure = f"Telegram cooldown ({error.seconds}s)"
             except (RPCError, OSError, asyncio.TimeoutError):
                 failure = "Telegram search unavailable"

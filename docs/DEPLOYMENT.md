@@ -6,7 +6,9 @@ Run the commands from the repository directory. Set `APP_UID` and `APP_GID` in `
 
 Get a token from [BotFather](https://t.me/BotFather) and an API ID and hash from [Telegram's developer portal](https://my.telegram.org). Run `./setup.sh` from the checkout. The command creates local storage and `.env` when needed, builds the container, verifies the bot token, and prompts for three distinct reader accounts. Use `./setup.sh --qr` for terminal QR codes instead of phone login. The primary account becomes `OWNER_ID`. Setup starts the bot after reporting **3/3 connected**.
 
-Stop the bot before rerunning onboarding or using `./setup.sh --check` so two processes do not use the same session files. Existing sessions are checked and reused. If a slot is invalid, move that slot's `.session` file and any SQLite sidecars out of `sessions/` while the bot is stopped, then rerun setup.
+Stop this checkout's bot before rerunning onboarding or using `./setup.sh --check` so two processes do not use the same session files. Existing sessions are checked and reused. If a slot is invalid, move that slot's `.session` file and any SQLite sidecars out of `sessions/` while the bot is stopped, then rerun setup with the same Telegram account. Keep the existing `OWNER_ID` and any `.reader-id` files so setup can verify the account.
+
+New checkouts receive a Compose project name in `.env`. If setup reports that an existing project belongs to a different checkout, set a distinct `COMPOSE_PROJECT_NAME` in this checkout's `.env` and retry.
 
 ## Start and verify
 

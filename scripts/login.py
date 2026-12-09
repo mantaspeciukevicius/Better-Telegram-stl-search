@@ -39,6 +39,19 @@ def save_config(path, values):
         staged.unlink(missing_ok=True)
 
 
+def remember_reader(path, account_id):
+    """Reserve a reader slot for the same account on later re-login."""
+    expected = str(account_id)
+    if path.exists():
+        if path.read_text().strip() != expected:
+            raise ValueError("The account differs from this reader's saved identity.")
+        return
+    with NamedTemporaryFile(mode="w", dir=path.parent) as staged:
+        staged.write(f"{expected}\n")
+        staged.flush()
+        os.link(staged.name, path)
+
+
 async def account(session, settings, *, login=False, qr=False):
     client = TelegramClient(str(session), int(settings["API_ID"]), settings["API_HASH"],
                             receive_updates=login and qr, flood_sleep_threshold=0)
@@ -92,16 +105,31 @@ async def setup(root, *, check=False, qr=False, accounts=3):
     seen = set()
     credentials = {key: settings[key] for key in CREDENTIALS}
     slots = SLOTS[:accounts]
+    reader_ids = {alias: sessions / f"{stem}.reader-id" for alias, stem in SLOTS if alias != "primary"}
+    expected_ids = {alias: path.read_text().strip() for alias, path in reader_ids.items() if path.exists()}
+    expected_ids["primary"] = settings.get("OWNER_ID")
+
+    def check_identity(alias, account_id):
+        identity = str(account_id)
+        if expected_ids.get(alias) not in (None, "", identity):
+            slot = "configured owner" if alias == "primary" else "saved reader account"
+            print(f"{alias}: sign in with the {slot}.", flush=True)
+            return False
+        if account_id in seen or any(other != alias and value == identity for other, value in expected_ids.items()):
+            print(f"{alias}: this Telegram account is already assigned to another slot.", flush=True)
+            return False
+        return True
+
     for alias, stem in slots:
         path = sessions / f"{stem}.session"
         if not path.exists():
             continue
         try:
             account_id = await account(path, settings)
-            if account_id in seen:
-                raise ValueError("Duplicate account")
-            if alias == "primary" and settings.get("OWNER_ID") not in (None, "", str(account_id)):
-                raise ValueError("OWNER_ID does not match the primary account")
+            if not check_identity(alias, account_id):
+                continue
+            if not check and alias in reader_ids:
+                remember_reader(reader_ids[alias], account_id)
             connected[alias] = account_id
             seen.add(account_id)
             print(f"{alias}: connected", flush=True)
@@ -122,9 +150,10 @@ async def setup(root, *, check=False, qr=False, accounts=3):
         with TemporaryDirectory(dir=sessions) as directory:
             candidate = Path(directory) / "login.session"
             account_id = await account(candidate, settings, login=True, qr=qr)
-            if account_id in seen:
-                print(f"{alias}: this Telegram account is already connected.", flush=True)
+            if not check_identity(alias, account_id):
                 break
+            if alias in reader_ids:
+                remember_reader(reader_ids[alias], account_id)
             os.link(candidate, path)
         seen.add(account_id)
         connected[alias] = account_id

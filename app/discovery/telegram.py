@@ -22,6 +22,14 @@ CONTEXT_SEED_LIMIT = 2
 CONTEXT_WINDOW = 16
 
 
+class ContextFloodWait(errors.FloodWaitError):
+    """Keep useful context hits when Telegram pauses the remaining lookups."""
+
+    def __init__(self, error, hits):
+        super().__init__(error.request, capture=error.seconds)
+        self.hits = hits
+
+
 @dataclass(frozen=True, repr=False)
 class _PersonalFilesCursor:
     owner: object
@@ -165,39 +173,63 @@ class Telegram:
             if (getattr(source, "username", None) or "").casefold() in blocked_names:
                 continue
             checked += 1
-            peer = utils.get_input_peer(source)
-            low, high = max(0, seed.id - CONTEXT_WINDOW), seed.id + CONTEXT_WINDOW + 1
             try:
-                window = await self.call(functions.messages.GetHistoryRequest(
-                    peer=peer, offset_id=high, offset_date=None, add_offset=0, limit=2 * CONTEXT_WINDOW + 1,
-                    max_id=high, min_id=low, hash=0,
-                ), cache_entities=False)
-                messages = list(window.messages)
-                parent = direct_reply_to(seed)
-                if parent and not any(message.id == parent for message in messages):
-                    ids = [types.InputMessageID(parent)]
-                    request = (functions.channels.GetMessagesRequest(utils.get_input_channel(source), ids)
-                               if isinstance(source, types.Channel) else functions.messages.GetMessagesRequest(ids))
-                    messages.extend((await self.call(request, cache_entities=False)).messages)
-            except errors.FloodWaitError:
+                async for message in self._context_messages(source, seed):
+                    relation = context_match(seed, message)
+                    row = attachment(source, message, basic_group_link=True) if relation else None
+                    if row:
+                        key = (utils.get_peer_id(message.peer_id), message.id)
+                        caption = results[key][0][6] if key in results else (message.message or "")
+                        section = f"\n[{relation}]\n{seed.message[:2000]}"
+                        if section not in caption:
+                            caption += section
+                        results[key] = ((*row[:6], caption, row[7]), source.title)
+            except errors.FloodWaitError as error:
+                if results:
+                    raise ContextFloodWait(error, list(results.values())) from error
                 raise
-            except (errors.RPCError, OSError):
-                messages = []
-            for message in messages:
-                if not isinstance(message, types.Message):
-                    continue
-                relation = context_match(seed, message)
-                row = attachment(source, message, basic_group_link=True) if relation else None
-                if row:
-                    key = (utils.get_peer_id(message.peer_id), message.id)
-                    caption = results[key][0][6] if key in results else (message.message or "")
-                    section = f"\n[{relation}]\n{seed.message[:2000]}"
-                    if section not in caption:
-                        caption += section
-                    results[key] = ((*row[:6], caption, row[7]), source.title)
             if checked >= CONTEXT_SEED_LIMIT:
                 break
         return list(results.values())
+
+    async def _context_messages(self, source, seed):
+        try:
+            peer = utils.get_input_peer(source)
+        except (TypeError, ValueError):
+            return
+        parent = direct_reply_to(seed)
+        requests = [(None, functions.messages.GetHistoryRequest(
+            peer=peer, offset_id=seed.id, offset_date=None, add_offset=-CONTEXT_WINDOW,
+            limit=2 * CONTEXT_WINDOW + 1, max_id=0, min_id=0, hash=0,
+        ))]
+        if parent:
+            ids = [types.InputMessageID(parent)]
+            request = (functions.channels.GetMessagesRequest(utils.get_input_channel(source), ids)
+                       if isinstance(source, types.Channel) else functions.messages.GetMessagesRequest(ids))
+            requests.append((parent, request))
+        # A channel's linked discussion is a separate chat. Only query threads
+        # with replies in the same supergroup as the text hit.
+        replies = seed.replies
+        if isinstance(source, types.Channel) and source.megagroup and replies and replies.replies and not replies.comments:
+            requests.append((None, functions.messages.GetRepliesRequest(
+                peer=peer, msg_id=seed.id, offset_id=0, offset_date=None, add_offset=0,
+                limit=2 * CONTEXT_WINDOW, max_id=0, min_id=0, hash=0,
+            )))
+        seen = set()
+        for requested_id, request in requests:
+            if requested_id in seen:
+                continue
+            try:
+                response = await self.call(request, cache_entities=False)
+            except errors.FloodWaitError:
+                raise
+            except (errors.RPCError, OSError):
+                continue
+            for message in response.messages:
+                if (isinstance(message, types.Message) and message.peer_id == seed.peer_id
+                        and message.id not in seen):
+                    seen.add(message.id)
+                    yield message
 
     async def personal_files_page(self, query, cursor=None):
         """Return one page and an optional continuation for the same reader and query."""

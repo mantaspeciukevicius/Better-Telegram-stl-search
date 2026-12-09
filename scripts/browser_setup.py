@@ -1,6 +1,7 @@
 """One-time setup, reachable only on the browser container's loopback interface."""
 import argparse
 import asyncio
+import fcntl
 import html
 import io
 import os
@@ -108,24 +109,38 @@ img{{width:280px;max-width:100%;display:block}}</style><main><h1>Connect Telegra
         return web.Response(body=output.getvalue(), content_type="image/svg+xml")
 
     def save(self, session, owner_id):
+        with (self.destination.parent / ".setup.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.save_locked(session, owner_id)
+
+    def save_locked(self, session, owner_id):
         environment = ROOT / ".env"
+        settings = dotenv_values(environment)
+        owner = settings.get("OWNER_ID")
         if self.reader:
-            owner = dotenv_values(environment).get("OWNER_ID")
             identity = self.destination.with_suffix(".reader-id")
+            reserved = identity.exists()
+            if reserved and identity.read_text().strip() != str(owner_id):
+                raise ValueError("The account differs from this reader's saved identity.")
             known = {owner}
             for path in self.destination.parent.glob("reader*.reader-id"):
-                known.add(path.read_text().strip())
+                if path != identity:
+                    known.add(path.read_text().strip())
             if str(owner_id) in known:
                 raise ValueError("This Telegram account is already connected")
-            with identity.open("x") as handle:
-                handle.write(f"{owner_id}\n")
+            if not reserved:
+                with identity.open("x") as handle:
+                    handle.write(f"{owner_id}\n")
             try:
                 os.link(session, self.destination)
             except OSError:
-                identity.unlink()
+                if not reserved:
+                    identity.unlink()
                 raise
             return
-        values = {**dotenv_values(environment), **self.credentials, "OWNER_ID": str(owner_id)}
+        if owner not in (None, "", str(owner_id)):
+            raise ValueError("Sign in with the configured Telegram owner.")
+        values = {**settings, **self.credentials, "OWNER_ID": str(owner_id)}
         destination = self.destination
         with tempfile.NamedTemporaryFile(mode="w", dir=ROOT, prefix=".env.setup-", delete=False) as handle:
             staged = Path(handle.name)

@@ -2,7 +2,7 @@ name: telegram-file-search
 services:
   bot:
     build: .
-    image: telegram-file-search:local
+    image: ${COMPOSE_PROJECT_NAME:-telegram-file-search}:local
     user: "${APP_UID:-1000}:${APP_GID:-1000}"
     env_file: .env
     restart: unless-stopped

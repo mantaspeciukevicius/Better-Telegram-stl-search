@@ -5,7 +5,7 @@ import math
 import statistics
 from itertools import zip_longest
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from app.search import normalize
 
@@ -14,50 +14,66 @@ PUBLIC = ("telegramdb", "telemetry")
 PROVIDERS = ("searchbot", *NATIVE, *PUBLIC)
 
 
-def post_key(url):
-    """Treat Telegram post links with different UI query parameters as one post."""
+def post_key(url, reader=None):
+    """Canonical post identity, including account-local basic group IDs."""
+    if not url:
+        return None
     link = urlsplit(url)
-    return (link.scheme.lower(), link.netloc.lower(), link.path.rstrip("/")) if url else None
+    scheme, host = link.scheme.lower(), link.netloc.lower()
+    if scheme == "tg" and host == "openmessage":
+        params = parse_qs(link.query)
+        ids = [params.get(field, []) for field in ("chat_id", "message_id")]
+        if reader not in NATIVE or any(len(values) != 1 or not values[0].isdigit() for values in ids):
+            raise ValueError("Basic group post URLs need chat_id, message_id, and a reader (telegram1, telegram2, or telegram3)")
+        return ("basic", reader, *(int(values[0]) for values in ids))
+    if scheme in {"http", "https"} and host:
+        if host in {"t.me", "telegram.me", "telegram.dog"}:
+            params = parse_qs(link.query)
+            qualifiers = tuple((name, tuple(params[name])) for name in ("comment", "thread") if name in params)
+            return (scheme, host, link.path.rstrip("/"), qualifiers)
+        return (scheme, host, link.path.rstrip("/"), link.query)
+    raise ValueError("Expected an HTTP(S) post URL or a Telegram basic group post link")
+
+
+def target_post_key(entry):
+    if isinstance(entry, str):
+        return post_key(entry)
+    return post_key(entry["url"], entry.get("reader"))
 
 
 def target_id(result, targets):
-    url = post_key(result.get("url", ""))
+    url = post_key(result.get("url", ""), result.get("reader"))
     filename = result.get("filename", "").strip().casefold()
     # An explicitly labeled post wins if filenames are ambiguous.
     if url:
         for target in targets:
-            if url in {post_key(link) for link in target.get("urls", ())}:
+            if url in {target_post_key(link) for link in target.get("urls", ())}:
                 return target["id"]
     candidates = [target["id"] for target in targets
-                  if filename and filename in {name.strip().casefold() for name in target.get("filenames", ())}]
+                  if not target.get("urls") and filename
+                  and filename in {name.strip().casefold() for name in target.get("filenames", ())}]
     return candidates[0] if len(candidates) == 1 else None
 
 
-def native_union(runs, targets):
-    """Round-robin the original result lists, grouping verified duplicate identities."""
+def native_union(runs):
+    """Round-robin original ranks and keep the first occurrence of each known post."""
     combined = {}
     for group in zip_longest(*runs):
         for row in group:
             if row is None:
                 continue
-            key = target_id(row, targets) or post_key(row.get("url", ""))
-            if key is None:
-                key = ("file", normalize(row.get("filename", "")), row.get("size")) if row.get("size") else object()
-            previous = combined.get(key)
-            if previous is None or (row.get("opens") is True and previous.get("opens") is not True):
-                combined[key] = row
-            elif previous.get("opens") is True and row.get("opens") is True:
-                current_time, previous_time = row.get("seen_seconds"), previous.get("seen_seconds")
-                if current_time is not None and (previous_time is None or current_time < previous_time):
-                    combined[key] = row
+            key = post_key(row.get("url", ""), row.get("reader"))
+            if key is None and row.get("filename") and row.get("size"):
+                key = ("file", normalize(row["filename"]), row["size"])
+            combined.setdefault(key if key is not None else object(), row)
     return list(combined.values())
 
 
-def score(results, targets, limit, *, time_results=None):
+def score(results, targets, limit):
     top = results[:limit]
     hit_ids = {match for row in top if (match := target_id(row, targets))}
     checked = [row for row in top if row.get("opens") is not None]
-    useful = [row["seen_seconds"] for row in (top if time_results is None else time_results)
+    useful = [row["seen_seconds"] for row in top
               if row.get("opens") is True and row.get("seen_seconds") is not None and target_id(row, targets)]
     return {
         "correct_hits": len(hit_ids),
@@ -79,6 +95,12 @@ def evaluate(data, limit=20):
             raise ValueError(f"{key}: cases and target IDs must be unique and nonempty")
         if any(not (target.get("urls") or target.get("filenames")) for target in targets):
             raise ValueError(f"{key}: each target needs a filename or post URL")
+        known_urls = {}
+        for target in targets:
+            for url in target.get("urls", ()):
+                post = target_post_key(url)
+                if post is None or known_urls.setdefault(post, target["id"]) != target["id"]:
+                    raise ValueError(f"{key}: each target post URL must identify exactly one known file")
         cases[key] = case
 
     runs = {}
@@ -98,6 +120,9 @@ def evaluate(data, limit=20):
             if source.get("opens") is not None and type(source["opens"]) is not bool:
                 raise ValueError(f"{key}: opens must be true, false, or null")
             row = dict(source)
+            if provider in NATIVE:
+                row["reader"] = provider
+            post_key(row.get("url", ""), row.get("reader"))
             elapsed = row.get("seen_seconds")
             if elapsed is not None:
                 if type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed < 0:
@@ -111,19 +136,13 @@ def evaluate(data, limit=20):
     for key, case in cases.items():
         applicable = ("searchbot", *NATIVE, "telegram_combined", *(PUBLIC if case.get("public") else ()))
         observations = {provider: runs[(key, provider)] for provider in applicable if (key, provider) in runs}
-        combined_timing = None
         if all(provider in observations for provider in NATIVE):
-            observations["telegram_combined"] = native_union(
-                [observations[provider] for provider in NATIVE], case["targets"])
-            visible_targets = {target_id(row, case["targets"]) for row in observations["telegram_combined"][:limit]}
-            combined_timing = [row for provider in NATIVE for row in observations[provider]
-                               if target_id(row, case["targets"]) in visible_targets]
+            observations["telegram_combined"] = native_union([observations[provider] for provider in NATIVE])
         metrics = {}
         for provider in applicable:
             totals.setdefault(provider, []).append(None)
             if provider in observations:
-                result = score(observations[provider], case["targets"], limit,
-                               time_results=combined_timing if provider == "telegram_combined" else None)
+                result = score(observations[provider], case["targets"], limit)
                 totals[provider][-1] = metrics[provider] = result
         report["cases"][key] = {
             "scores": metrics,
