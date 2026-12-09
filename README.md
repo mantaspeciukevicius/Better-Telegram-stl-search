@@ -44,6 +44,10 @@ Set `PUBLIC_SEARCH_USER_ID` to allow a second account to search its own joined c
 
 See the [deployment guide](docs/DEPLOYMENT.md), [architecture](docs/ARCHITECTURE.md), and [security model](docs/SECURITY.md) for additional readers, private source approval, and backups.
 
+## Compare search quality
+
+Use the [offline benchmark](docs/SEARCH_QUALITY.md) to compare known-file recall, working links, and time to the first useful result against your Telegram accounts and public discovery tools.
+
 ## Run the tests
 
 ```bash

@@ -1,0 +1,40 @@
+{
+  "cases": [
+    {
+      "id": "public-exact-filename",
+      "query": "scale model",
+      "public": true,
+      "targets": [
+        {"id": "model", "filenames": ["Scale Model.stl"], "urls": ["https://t.me/example_public_models/42"]},
+        {"id": "bundle", "filenames": ["Scale Model Bundle.zip"]}
+      ]
+    },
+    {
+      "id": "private-linked-caption",
+      "query": "Example Studio vehicle crew",
+      "targets": [{"id": "crew", "urls": ["https://t.me/c/1111111111/38"]}]
+    }
+  ],
+  "runs": [
+    {"case": "public-exact-filename", "provider": "searchbot", "results": [
+      {"filename": "Scale Model.stl", "url": "https://t.me/example_public_models/42", "opens": true, "seen_seconds": 2},
+      {"filename": "Scale Model Bundle.zip", "opens": true, "seen_seconds": 4}
+    ]},
+    {"case": "public-exact-filename", "provider": "telegram1", "results": [
+      {"filename": "Scale Model.stl", "url": "https://t.me/example_public_models/42", "opens": true, "seen_seconds": 3}
+    ]},
+    {"case": "public-exact-filename", "provider": "telegram2", "start_seconds": 6, "results": [
+      {"filename": "Scale Model.stl", "url": "https://t.me/example_public_models/42?single", "opens": false},
+      {"filename": "Scale Model Bundle.zip", "opens": true, "seen_seconds": 3}
+    ]},
+    {"case": "public-exact-filename", "provider": "telegram3", "start_seconds": 12, "results": []},
+    {"case": "public-exact-filename", "provider": "telegramdb", "results": []},
+    {"case": "public-exact-filename", "provider": "telemetry", "results": [
+      {"filename": "Scale Model.stl", "url": "https://t.me/example_public_models/42", "opens": null}
+    ]},
+    {"case": "private-linked-caption", "provider": "searchbot", "results": [
+      {"filename": "part3.stl", "url": "https://t.me/c/1111111111/38", "opens": true, "seen_seconds": 5}
+    ]},
+    {"case": "private-linked-caption", "provider": "telegram1", "results": []}
+  ]
+}

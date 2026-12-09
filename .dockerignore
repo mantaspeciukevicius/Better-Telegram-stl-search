@@ -7,3 +7,5 @@
 !scripts/login.py
 !scripts/probe.py
 !scripts/browser_setup.py
+
+!scripts/search_quality.py
