@@ -27,28 +27,16 @@ cd Better-Telegram-stl-search
 ```
 
 1. Create a bot with [BotFather](https://t.me/BotFather) and obtain an API ID and hash from [Telegram's developer portal](https://my.telegram.org).
-2. From the repository directory, prepare the local configuration and storage folders.
+2. From the repository directory, run:
 
    ```bash
-   cp .env.example .env
-   chmod 600 .env
-   mkdir -p -m 700 data sessions backups
+   ./setup.sh
    ```
 
-3. Set `BOT_TOKEN`, `API_ID`, and `API_HASH` in `.env`. If your host user has a UID or GID other than 1000, set `APP_UID` and `APP_GID` to match the owner of the storage folders.
-4. Build and authenticate your primary Telegram user session.
+Enter the bot token and API credentials when prompted, then connect three distinct Telegram accounts. The first is the bot owner. For QR login, run `./setup.sh --qr` and scan each code from the corresponding account. The script saves the owner ID, verifies **3/3 connected**, and starts the bot. Send `/start` from the primary account.
 
-   ```bash
-   docker compose build
-   docker compose run --rm --no-deps bot python -m scripts.login
-   ```
-
-5. Set `OWNER_ID` in `.env` to the user ID printed by the login command. Start the bot and send `/start` from that account.
-
-   ```bash
-   docker compose up -d
-   docker compose ps
-   ```
+The default is three accounts. Use `./setup.sh --accounts 1` or `--accounts 2` for a smaller deployment.
+Rerun setup to complete missing slots. To verify existing sessions, stop the bot with `docker compose stop bot`, run `./setup.sh --check`, then bring it back with `docker compose up -d bot`.
 
 Set `PUBLIC_SEARCH_USER_ID` to allow a second account to search its own joined chats and the public index from its private chat with the bot. Live search requires a connected reader for that account. The owner controls private index access, background jobs, and administration. Keep `.env`, the reader sessions, index, and backups local to your deployment.
 

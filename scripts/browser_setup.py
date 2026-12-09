@@ -16,7 +16,7 @@ from dotenv import dotenv_values
 from qrcode.image.svg import SvgPathFillImage
 from telethon import TelegramClient, errors
 
-ROOT = Path("/setup")
+ROOT = Path(os.environ.get("TELEGRAM_SETUP_ROOT", "/setup"))
 PORT = 18773
 
 

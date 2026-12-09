@@ -4,17 +4,9 @@ Run the commands from the repository directory. Set `APP_UID` and `APP_GID` in `
 
 ## First authentication
 
-1. Get a fresh token from [BotFather](https://t.me/BotFather) using `/newbot`.
-2. Get an API ID and hash from [Telegram's developer portal](https://my.telegram.org) under API development tools.
-3. Fill in `BOT_TOKEN`, `API_ID`, and `API_HASH` in the owner-only `.env` file.
-4. Run the following in a terminal on your Docker host and enter the prompts there.
+Get a token from [BotFather](https://t.me/BotFather) and an API ID and hash from [Telegram's developer portal](https://my.telegram.org). Run `./setup.sh` from the checkout. The command creates local storage and `.env` when needed, builds the container, verifies the bot token, and prompts for three distinct reader accounts. Use `./setup.sh --qr` for terminal QR codes instead of phone login. The primary account becomes `OWNER_ID`. Setup starts the bot after reporting **3/3 connected**.
 
-```bash
-docker compose build
-docker compose run --rm --no-deps bot python -m scripts.login
-```
-
-Record the printed numeric ID as `OWNER_ID` in `.env`. The authenticated session and bot allowlist must refer to the same personal account.
+Stop the bot before rerunning onboarding or using `./setup.sh --check` so two processes do not use the same session files. Existing sessions are checked and reused. If a slot is invalid, move that slot's `.session` file and any SQLite sidecars out of `sessions/` while the bot is stopped, then rerun setup.
 
 ## Start and verify
 
@@ -24,7 +16,7 @@ docker compose ps
 docker compose logs --tail=30 bot
 ```
 
-Use `/start` from the owner account and then `/channels STL`. Use a second account to confirm it receives no response. Choose a public unjoined source for `/index`, run `/search` with an observed filename, and open the original link. Use `docker compose restart bot`, wait for the service to become healthy, and repeat the local search. Test a mid-job restart separately and compare the job and index state. No host reboot is required for this check.
+Use `/start` from the owner account and then `/channels STL`. Confirm that the bot replies to the primary account. Choose a public unjoined source for `/index`, run `/search` with an observed filename, and open the original link. Use `docker compose restart bot`, wait for the service to become healthy, and repeat the local search. Test a mid-job restart separately and compare the job and index state. No host reboot is required for this check.
 
 To test unjoined history and captionless sample links directly, stop this service first so it does not share the session file with a second process.
 
@@ -50,7 +42,7 @@ Check the deployment directory with `du -h -d 1 .` and the host's available spac
 
 ## Background inventory and extra Telegram readers
 
-The primary login still owns the bot. Slots `reader2` and `reader3` are additional Telegram read sessions. Complete one QR login at a time in the same private browser environment. Start the browser setup helper with `python -m scripts.browser_setup --reader reader2` or `--reader reader3`. The helper uses the stored Telegram API credentials, publishes its temporary loopback URL to the owner-only `sessions/.setup-url` file, and never changes the bot token or owner. Restart the bot after adding a reader. A repeated login to the same account does not count as a second reader.
+The primary login owns the bot. Slots `reader2` and `reader3` are additional Telegram read sessions. Use the same terminal setup command to add them. The browser helper is optional for deployments that already expose a private viewer. It expects the project directory at `/setup` or at the path set in `TELEGRAM_SETUP_ROOT`.
 
 The scheduler refreshes connected accounts' joined public groups and channels. It separately loads one bounded page of older history or new documents per turn. Rate limits remain in force during both jobs and background scans. `/stats` reports coverage and connected reader slots. A large history takes time.
 
