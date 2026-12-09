@@ -16,7 +16,7 @@ from telethon.tl import types
 
 from app.discovery.telegram import USERNAME, basic_group_post_link
 from app.jobs import DEEP_MODES
-from app.search import ARCHIVES, live_query_terms, live_rank, normalize, query_variants, split_query
+from app.search import ARCHIVES, CAPTION_MATCHES, live_query_terms, live_rank, normalize, query_variants, split_query
 
 SCOPES = {"joined": "Joined", "unjoined": "Unjoined", "both": "Both", "private": "Private"}
 PRIVATE_POST_LINK = re.compile(r"https://t\.me/c/(\d+)/(\d+)(?:[/?].*)?$")
@@ -63,11 +63,12 @@ class UnifiedSearch:
     failures: dict = field(default_factory=dict)
     checked_posts: set = field(default_factory=set)
     verified_posts: set = field(default_factory=set)
+    context_pending: set = field(default_factory=set)
     further_rounds: int = 0
 
     @property
     def can_fetch(self):
-        return self.further_rounds < LIVE_FURTHER_LIMIT and any(self.pending.values())
+        return self.further_rounds < LIVE_FURTHER_LIMIT and (any(self.pending.values()) or bool(self.context_pending))
 
 HELP = """Private Telegram File Search
 
@@ -233,7 +234,7 @@ class UI:
         requester = getattr(self.settings, "public_search_user_id" if public_only else "owner_id", None)
         primary, fallback = result_sets if result_sets is not None else self.matching_rows(query, stl, archives, scope)
         if stl:
-            caption_matches = sum(row["match"] == "Caption only" for row in primary)
+            caption_matches = sum(row["match"] in CAPTION_MATCHES for row in primary)
             label = "STL filename"
             count = len(primary) - caption_matches
         else:
@@ -350,7 +351,7 @@ class UI:
             return link.removeprefix("https://t.me/").partition("/")[0].casefold() in blocked_names
         return False
 
-    async def fetch_live_hits(self, state, *, initial=False):
+    async def fetch_live_hits(self, state, *, initial=False, context_only=False):
         async def search(alias, reader):
             pending = state.pending[alias]
             continuation = []
@@ -359,7 +360,8 @@ class UI:
             failure = None
             try:
                 async with asyncio.timeout(20):
-                    for _ in range(len(pending) if initial else min(1, len(pending))):
+                    page_count = len(pending) if initial else min(1, len(pending))
+                    for _ in range(0 if context_only else page_count):
                         term, cursor = pending[0]
                         page = getattr(reader, "personal_files_page", None)
                         if page:
@@ -371,6 +373,10 @@ class UI:
                             continuation.append((term, next_cursor))
                         matches.extend(hits)
                         searched = True
+                    if not initial and alias in state.context_pending:
+                        matches.extend(await reader.context_files(state.query))
+                        state.context_pending.discard(alias)
+                        searched = True
             except FloodWaitError as error:
                 failure = f"Telegram cooldown ({error.seconds}s)"
             except (RPCError, OSError, asyncio.TimeoutError):
@@ -378,7 +384,8 @@ class UI:
             pending.extend(continuation)
             return alias, reader, matches, searched, failure
 
-        aliases = [alias for alias in state.readers if state.pending[alias]]
+        aliases = [alias for alias in state.readers
+                   if (not context_only and state.pending[alias]) or (not initial and alias in state.context_pending)]
         responses = await asyncio.gather(*(search(alias, state.readers[alias]) for alias in aliases))
         variants = query_variants(state.query)
         _, requested_extension = split_query(state.query)
@@ -456,7 +463,7 @@ class UI:
         elif state.further_rounds >= LIVE_FURTHER_LIMIT:
             header.append("Live search reached its page limit.")
         elif state.readers:
-            header.append("Live search checks one Telegram page per account and term at a time.")
+            header.append("Live search is bounded. Search further also checks linked posts.")
         else:
             header.append("No live readers connected.")
         if notice:
@@ -489,6 +496,7 @@ class UI:
         state = UnifiedSearch(sender, owner, query, stl, readers,
                               {alias: [(term, None) for term in terms] for alias in readers},
                               time.monotonic() + 15 * 60)
+        state.context_pending = {alias for alias, reader in readers.items() if hasattr(reader, "context_files")}
         self.merge_hits(state, self.indexed_search_hits(state), reorder=True)
         self.live_views[key] = state
         if len(self.live_views) > 40:
@@ -499,6 +507,8 @@ class UI:
             response = await message.answer(text, reply_markup=markup)
         if readers:
             await self.fetch_live_hits(state, initial=True)
+            if not state.hits and state.context_pending:
+                await self.fetch_live_hits(state, context_only=True)
         text, markup = await self.unified_page(state, key)
         if response is None:
             await message.answer(text, reply_markup=markup)

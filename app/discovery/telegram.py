@@ -9,7 +9,7 @@ from threading import Lock
 
 from telethon import errors, functions, types, utils
 
-from app.search import EXTENSIONS
+from app.search import EXTENSIONS, compact, normalize, split_query
 
 USERNAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{3,31}\Z")
 REFERENCE = re.compile(r"(?:https?://t\.me/(?:s/)?|(?<![\w@])@)([\w]{4,32})(?![\w])", re.ASCII)
@@ -18,6 +18,8 @@ LIVE_CHANNEL_LIMIT = 256
 LIVE_POST_CHANNEL_LIMIT = 2
 LIVE_POST_BATCH_LIMIT = 25
 LIVE_SEARCH_PAGE_SIZE = 50
+CONTEXT_SEED_LIMIT = 2
+CONTEXT_WINDOW = 16
 
 
 @dataclass(frozen=True, repr=False)
@@ -73,6 +75,28 @@ def attachment(chat, message, *, basic_group_link=False):
             (message.message or "") if username else "", message.date.isoformat())
 
 
+def direct_reply_to(message):
+    header = getattr(message, "reply_to", None)
+    if not isinstance(header, types.MessageReplyHeader):
+        return None
+    peer = header.reply_to_peer_id
+    if peer is not None and peer != message.peer_id:
+        return None
+    if header.forum_topic and header.reply_to_top_id in (None, header.reply_to_msg_id):
+        return None
+    return header.reply_to_msg_id
+
+
+def context_match(seed, message):
+    if seed.id == message.id or seed.peer_id != message.peer_id:
+        return None
+    if seed.grouped_id and seed.grouped_id == message.grouped_id:
+        return "Album caption"
+    if direct_reply_to(seed) == message.id or direct_reply_to(message) == seed.id:
+        return "Linked reply"
+    return None
+
+
 class Telegram:
     def __init__(self, client, db, delay, *, reader="primary"):
         self.client = client
@@ -112,6 +136,68 @@ class Telegram:
         """One bounded document search using this reader's own Telegram account."""
         hits, _ = await self.personal_files_page(query)
         return hits
+
+    async def context_files(self, query):
+        """Find attachments explicitly linked to text hits in a bounded Telegram search."""
+        stem, _ = split_query(query)
+        terms = normalize(stem).split()
+        if not terms:
+            return []
+        response = await self.call(functions.messages.SearchGlobalRequest(
+            q=stem, filter=types.InputMessagesFilterEmpty(), min_date=None, max_date=None,
+            offset_rate=0, offset_peer=types.InputPeerEmpty(), offset_id=0, limit=20,
+        ), cache_entities=False)
+        sources = {utils.get_peer_id(chat): chat for chat in response.chats if joined(chat)}
+        blocked = self.db.read("SELECT chat,username FROM blocked_sources")
+        blocked_ids = {row["chat"] for row in blocked}
+        blocked_names = {(row["username"] or "").casefold() for row in blocked if row["username"]}
+        self._remember_live_channels(sources.values())
+        results = {}
+        checked = 0
+        seeds = [message for message in response.messages if isinstance(message, types.Message)
+                 and message.message and all(term in compact(message.message) for term in terms)]
+        seeds.sort(key=lambda message: bool(message.grouped_id or direct_reply_to(message) or message.replies),
+                   reverse=True)
+        for seed in seeds:
+            source = sources.get(utils.get_peer_id(seed.peer_id))
+            if source is None or source_id(source) in blocked_ids or utils.get_peer_id(source) in blocked_ids:
+                continue
+            if (getattr(source, "username", None) or "").casefold() in blocked_names:
+                continue
+            checked += 1
+            peer = utils.get_input_peer(source)
+            low, high = max(0, seed.id - CONTEXT_WINDOW), seed.id + CONTEXT_WINDOW + 1
+            try:
+                window = await self.call(functions.messages.GetHistoryRequest(
+                    peer=peer, offset_id=high, offset_date=None, add_offset=0, limit=2 * CONTEXT_WINDOW + 1,
+                    max_id=high, min_id=low, hash=0,
+                ), cache_entities=False)
+                messages = list(window.messages)
+                parent = direct_reply_to(seed)
+                if parent and not any(message.id == parent for message in messages):
+                    ids = [types.InputMessageID(parent)]
+                    request = (functions.channels.GetMessagesRequest(utils.get_input_channel(source), ids)
+                               if isinstance(source, types.Channel) else functions.messages.GetMessagesRequest(ids))
+                    messages.extend((await self.call(request, cache_entities=False)).messages)
+            except errors.FloodWaitError:
+                raise
+            except (errors.RPCError, OSError):
+                messages = []
+            for message in messages:
+                if not isinstance(message, types.Message):
+                    continue
+                relation = context_match(seed, message)
+                row = attachment(source, message, basic_group_link=True) if relation else None
+                if row:
+                    key = (utils.get_peer_id(message.peer_id), message.id)
+                    caption = results[key][0][6] if key in results else (message.message or "")
+                    section = f"\n[{relation}]\n{seed.message[:2000]}"
+                    if section not in caption:
+                        caption += section
+                    results[key] = ((*row[:6], caption, row[7]), source.title)
+            if checked >= CONTEXT_SEED_LIMIT:
+                break
+        return list(results.values())
 
     async def personal_files_page(self, query, cursor=None):
         """Return one page and an optional continuation for the same reader and query."""

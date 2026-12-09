@@ -97,3 +97,35 @@ def test_cursor_cannot_cross_query_or_accounts(tmp_path):
         other_reader.call.assert_not_awaited()
 
     asyncio.run(verify())
+
+
+def test_context_search_matches_album_and_direct_reply_but_not_adjacent_posts(tmp_path):
+    async def verify():
+        from telethon.tl import functions
+        from app.search import live_rank
+
+        chat = group(12)
+        peer = types.PeerChat(chat.id)
+        caption = types.Message(30, peer, date=NOW, message="Scale model by Example Studio", grouped_id=40)
+        album = document(peer, 31, "thing.stl")
+        album.grouped_id = 40
+        reply = document(peer, 32, "part.zip")
+        reply.reply_to = types.MessageReplyHeader(reply_to_msg_id=30)
+        unrelated = document(peer, 33, "unrelated.stl")
+        cross = document(peer, 34, "cross.stl")
+        cross.reply_to = types.MessageReplyHeader(reply_to_msg_id=30, reply_to_peer_id=types.PeerChat(99))
+        reader = Telegram(None, Database(tmp_path / "context.sqlite"), 0)
+        reader.call = AsyncMock(side_effect=[
+            types.messages.Messages([caption], [], [chat], []),
+            types.messages.Messages([caption, album, reply, unrelated, cross], [], [chat], []),
+        ])
+
+        hits = await reader.context_files("Example Studio")
+        assert [row[2] for row, _ in hits] == ["thing.stl", "part.zip"]
+        assert [live_rank(("Example Studio",), row[2], row[6], row[3])[1] for row, _ in hits] == [
+            "Album caption", "Linked reply"]
+        assert hits[0][0][1].endswith("message_id=31")
+        assert reader.db.read("SELECT * FROM documents") == []
+        assert isinstance(reader.call.await_args_list[0].args[0], functions.messages.SearchGlobalRequest)
+
+    asyncio.run(verify())

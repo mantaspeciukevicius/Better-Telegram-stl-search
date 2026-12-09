@@ -6,6 +6,8 @@ from rapidfuzz import fuzz
 ARCHIVES = {"zip", "rar", "7z"}
 MODELS = {"stl", "3mf", "obj", "step", "stp", "blend", "gcode", "f3d"}
 EXTENSIONS = ARCHIVES | MODELS
+CONTEXT_MARKERS = {"[Album caption]": "Album caption", "[Linked reply]": "Linked reply"}
+CAPTION_MATCHES = {"Caption only", *CONTEXT_MARKERS.values()}
 
 
 def normalize(value):
@@ -89,9 +91,12 @@ def rank(query, filename, caption, extension, *, alias_search=False):
         if score >= 86:
             strength, label = 1, "Fuzzy filename"
         else:
-            caption_text = compact(caption)
-            if all(term in caption_text for term in terms):
-                return (0, 0, 0), "Caption only"
+            sections = re.split(r"\n(\[Album caption\]|\[Linked reply\])\n", caption)
+            if all(term in compact(sections[0]) for term in terms):
+                return (0, 0, 2), "Caption only"
+            for marker, context in zip(sections[1::2], sections[2::2]):
+                if all(term in compact(context) for term in terms):
+                    return (0, 0, 1), CONTEXT_MARKERS[marker]
             return None
     tier = 3 if extension == "stl" else 1 if extension in ARCHIVES else 2
     return (strength, tier, score), label

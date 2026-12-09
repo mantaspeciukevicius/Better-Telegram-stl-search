@@ -95,3 +95,21 @@ def test_secondary_cannot_see_owner_private_index(tmp_path):
         assert "Private bolter.stl" not in reply.edit_text.call_args.args[0]
 
     asyncio.run(verify())
+
+
+def test_live_search_falls_back_to_linked_context_when_no_files_match(tmp_path):
+    async def verify():
+        ui = UI(None, Database(tmp_path / "context.sqlite"), SimpleNamespace(owner_id=1))
+        row, title = hit(8, "part.stl")
+        context = AsyncMock(return_value=[((*row[:6], "\n[Linked reply]\nExample Studio", row[7]), title)])
+        reader = SimpleNamespace(account_id=1, account_label="Owner",
+                                 personal_files_page=AsyncMock(return_value=([], None)), context_files=context)
+        ui.inventory = SimpleNamespace(readers={"primary": reader})
+        message = SimpleNamespace(from_user=SimpleNamespace(id=1), answer=AsyncMock())
+        await ui.personal_search(message, "Example Studio")
+        context.assert_awaited_once_with("Example Studio")
+        assert "part.stl" in message.answer.call_args.args[0]
+        assert "Linked reply" in message.answer.call_args.args[0]
+        assert message.answer.call_args.kwargs["reply_markup"].inline_keyboard[0][0].url.endswith("/8")
+
+    asyncio.run(verify())
