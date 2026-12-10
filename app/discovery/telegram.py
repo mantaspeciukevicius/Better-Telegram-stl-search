@@ -61,7 +61,7 @@ def basic_group_post_link(chat_id, message_id):
     return f"tg://openmessage?chat_id={chat_id}&message_id={message_id}"
 
 
-def attachment(chat, message, *, basic_group_link=False):
+def attachment_document(message):
     media = getattr(message, "media", None)
     if not isinstance(media, types.MessageMediaDocument) or not isinstance(media.document, types.Document):
         return None
@@ -70,6 +70,14 @@ def attachment(chat, message, *, basic_group_link=False):
     ext = PurePath(name).suffix.lower().lstrip(".")
     if ext not in EXTENSIONS:
         return None
+    return document, name, ext
+
+
+def attachment(chat, message, *, basic_group_link=False):
+    details = attachment_document(message)
+    if details is None:
+        return None
+    document, name, ext = details
     username = getattr(chat, "username", None)
     if username:
         link = f"https://t.me/{username}/{message.id}"
@@ -314,6 +322,21 @@ class Telegram:
         with self._live_channels_lock:
             ref = self._live_channels.get(channel_id)
             return bool(ref and ref[1] > time.monotonic())
+
+    async def save_basic_post(self, chat_id, post_id):
+        """Forward a verified basic-group file to this account's Saved Messages."""
+        if type(chat_id) is not int or chat_id <= 0 or type(post_id) is not int or post_id <= 0:
+            return False
+        response = await self.call(functions.messages.GetMessagesRequest([types.InputMessageID(post_id)]),
+                                   cache_entities=False)
+        peer = types.PeerChat(chat_id)
+        if not any(isinstance(message, types.Message) and message.id == post_id and message.peer_id == peer
+                   and attachment_document(message) is not None for message in getattr(response, "messages", ())):
+            return False
+        await self.call(functions.messages.ForwardMessagesRequest(
+            from_peer=types.InputPeerChat(chat_id), id=[post_id], to_peer=types.InputPeerSelf(),
+        ), cache_entities=False)
+        return True
 
     async def verify_live_channel_posts(self, posts):
         """Check exact documents using channel references seen by this account."""

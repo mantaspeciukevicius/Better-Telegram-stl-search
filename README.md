@@ -23,7 +23,7 @@ Telegram searches across an account’s joined chats in pages. Some groups can b
 
 **More results** shows the next page of matches already found. **Search further** asks Telegram for more, up to five times per search. It can also find a file whose name is generic when the search words appear in the same album or a linked reply. After a restart or idle timeout, the bot can reload the same result message. Live results may come back in a different order.
 
-Tap **Open original post** to reach the file. If the bot only knows that another connected account can open the post, it names that account and offers **Copy filename**.
+Tap **Open original post** to reach the file. For older Telegram groups, tap **Save to Saved Messages** to forward the file to your own Saved Messages if Telegram allows it. If the bot only knows that another connected account can open the post, it names that account and offers **Copy filename**.
 
 ## Who can use the bot
 

@@ -24,7 +24,7 @@ def fixture(tmp_path):
 
 def test_index_appears_first_and_merges_with_live_in_one_message(tmp_path):
     async def verify():
-        ui = UI(None, fixture(tmp_path), SimpleNamespace(owner_id=1))
+        ui = UI(SimpleNamespace(token="test-token"), fixture(tmp_path), SimpleNamespace(owner_id=1))
         reply = SimpleNamespace(edit_text=AsyncMock())
         message = SimpleNamespace(from_user=SimpleNamespace(id=1), answer=AsyncMock(return_value=reply))
 

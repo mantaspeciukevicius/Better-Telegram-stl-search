@@ -202,7 +202,7 @@ def test_context_cooldown_preserves_earlier_hits_in_bot_and_provider_state(tmp_p
     reader = Telegram(client, db, 0)
     reader.account_id = 1
     reader.account_label = "Test reader"
-    ui = UI(None, db, SimpleNamespace(owner_id=1))
+    ui = UI(SimpleNamespace(token="test-token"), db, SimpleNamespace(owner_id=1))
     ui.inventory = SimpleNamespace(readers={"primary": reader})
     message = SimpleNamespace(from_user=SimpleNamespace(id=1), answer=AsyncMock())
 

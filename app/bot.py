@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import json
 import re
 import secrets
@@ -11,7 +12,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telethon.errors import (
-    ChannelInvalidError, ChannelPrivateError, ChatIdInvalidError, FloodWaitError,
+    ChannelInvalidError, ChannelPrivateError, ChatForwardsRestrictedError, ChatIdInvalidError, FloodWaitError,
     PeerIdInvalidError, RPCError, UserNotParticipantError,
 )
 from telethon import utils
@@ -23,7 +24,8 @@ from app.search import ARCHIVES, CAPTION_MATCHES, live_query_terms, live_rank, n
 
 SCOPES = {"joined": "Joined", "unjoined": "Unjoined", "both": "Both", "private": "Private"}
 PRIVATE_POST_LINK = re.compile(r"https://t\.me/c/(\d+)/(\d+)(?:[/?].*)?$")
-BASIC_POST_LINK = re.compile(r"tg://openmessage\?chat_id=(\d+)&message_id=\d+$")
+BASIC_POST_LINK = re.compile(r"tg://openmessage\?chat_id=([0-9]+)&message_id=([0-9]+)$")
+BASIC_SAVE_CALLBACK = re.compile(r"basic_save:([0-9]{1,19}):([0-9]{1,10}):([0-9a-f]{20})")
 LIVE_FURTHER_LIMIT = 5
 LIVE_PRIORITY_LIMIT = 3
 LIVE_VIEW_IDLE_SECONDS = 15 * 60
@@ -220,10 +222,22 @@ class UI:
             return link
         return ""
 
+    def basic_save_signature(self, sender, chat, post):
+        payload = f"basic-save:{sender}:{chat}:{post}".encode()
+        return hmac.digest(self.bot.token.encode(), payload, "sha256").hex()[:20]
+
+    def post_action(self, sender, number, filename, *, link="", switch_to=""):
+        basic = BASIC_POST_LINK.fullmatch(link)
+        if basic:
+            chat, post = basic.groups()
+            signature = self.basic_save_signature(sender, chat, post)
+            return button(f"Save to Saved Messages {number}", action=f"basic_save:{chat}:{post}:{signature}"), ""
+        return result_action(number, filename, link=link, switch_to=switch_to)
+
     def live_result_action(self, sender, number, row, reader):
         link = self.live_open_link(sender, row, reader)
         switch_to = clip(reader.account_label, 35) if not link and reader.account_id != sender else ""
-        return result_action(number, row[2], link=link, switch_to=switch_to)
+        return self.post_action(sender, number, row[2], link=link, switch_to=switch_to)
 
     def indexed_result_action(self, sender, number, row):
         if row["visibility"] == "public":
@@ -240,7 +254,7 @@ class UI:
             link = row["link"] or f'https://t.me/c/{chat_id}/{row["message"]}'
         other = next((readers[name] for name in approved if name != alias and name in readers), None)
         label = clip(other.account_label, 35) if other else ""
-        return result_action(number, row["filename"], link=link, switch_to=label)
+        return self.post_action(sender, number, row["filename"], link=link, switch_to=label)
 
     def view(self, query, stl=False, archives=True, page=0, deep=False, scope="both", result_sets=None, *, public_only=False):
         requester = getattr(self.settings, "public_search_user_id" if public_only else "owner_id", None)
@@ -865,8 +879,43 @@ class UI:
             self.db.conn.executemany("INSERT OR IGNORE INTO notifications VALUES(?,?)",
                                      [(watch["query"], row["rowid"]) for row in primary + fallback])
 
+    async def save_basic_result(self, event, data):
+        request = BASIC_SAVE_CALLBACK.fullmatch(data)
+        sender = event.from_user.id
+        message = event.message
+        chat = getattr(message, "chat", None)
+        author = getattr(message, "from_user", None)
+        alias = self.reader_alias(sender)
+        if (not request or not chat or chat.type != "private" or chat.id != sender
+                or not author or author.id != self.bot.id or not alias):
+            await event.answer("This file button is unavailable.", show_alert=True)
+            return
+        group, post, signature = request.groups()
+        if (not hmac.compare_digest(signature, self.basic_save_signature(sender, group, post))
+                or self.live_source_blocked(basic_group_post_link(group, post), *self.blocked_live_sources())):
+            await event.answer("This file button is unavailable.", show_alert=True)
+            return
+        reader = self.inventory.readers[alias]
+        try:
+            saved = await asyncio.wait_for(reader.save_basic_post(int(group), int(post)), timeout=9)
+        except ChatForwardsRestrictedError:
+            status = "Telegram blocks forwarding from this group. Search for the filename there."
+        except FloodWaitError as error:
+            status = f"Telegram asked this account to wait {error.seconds}s before trying again."
+        except asyncio.TimeoutError:
+            status = "Could not confirm the save. Check Saved Messages before trying again."
+        except (RPCError, OSError):
+            status = "Could not save this file. Search for the filename in the group."
+        else:
+            status = ("Saved to your Saved Messages." if saved
+                      else "This post is no longer available to your account.")
+        await event.answer(status, show_alert=True)
+
     async def callback(self, event):
         data = event.data or ""
+        if data.startswith("basic_save:"):
+            await self.save_basic_result(event, data)
+            return
         if data.startswith(("live_more:", "live_further:")):
             action, _, value = data.partition(":")
             key, _, requested = value.partition(":")

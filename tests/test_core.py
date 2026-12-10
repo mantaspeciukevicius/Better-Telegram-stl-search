@@ -252,7 +252,7 @@ def test_personal_telegram_search_uses_invoking_accounts_reader(tmp_path):
         ((2, "tg://openmessage?chat_id=123&message_id=2", "Krieg_Commissar.rar", "rar", "application/octet-stream",
           123, "", "2026-12-08"), "Dan's backup"),
     ]))
-    ui = UI(None, db, SimpleNamespace(public_search_user_id=7))
+    ui = UI(SimpleNamespace(token="test-token"), db, SimpleNamespace(public_search_user_id=7))
     ui.inventory = SimpleNamespace(readers={"primary": owner, "reader3": dan})
     message = SimpleNamespace(from_user=SimpleNamespace(id=7), text="/stl krieg", answer=AsyncMock())
     asyncio.run(ui.command(message))
@@ -260,8 +260,9 @@ def test_personal_telegram_search_uses_invoking_accounts_reader(tmp_path):
     assert dan.personal_files.await_args_list[0].args == ("krieg",)
     assert message.answer.call_args.args[0].count("Krieg_Commissar.rar") == 1
     button = message.answer.call_args.kwargs["reply_markup"].inline_keyboard[0][0]
-    assert button.text == "Open original post 1"
-    assert button.url == "tg://openmessage?chat_id=123&message_id=1"
+    assert button.text == "Save to Saved Messages 1"
+    assert button.url is None
+    assert button.callback_data.startswith("basic_save:123:1:")
     assert db.read("SELECT * FROM documents") == []
 
 
@@ -323,7 +324,7 @@ def test_indexed_private_buttons_use_the_account_with_access(tmp_path):
     db = Database(tmp_path / "indexed-actions.sqlite")
     readers = {"primary": SimpleNamespace(account_id=12, account_label="Owner"),
                "reader2": SimpleNamespace(account_id=7, account_label="@other")}
-    ui = UI(None, db, SimpleNamespace(owner_id=12))
+    ui = UI(SimpleNamespace(token="test-token"), db, SimpleNamespace(owner_id=12))
     ui.inventory = SimpleNamespace(readers=readers)
 
     for peer, reader, filename, link in (
@@ -337,7 +338,41 @@ def test_indexed_private_buttons_use_the_account_with_access(tmp_path):
 
     text, markup = ui.view("basic crew", scope="private")
     assert "Basic crew.stl" in text
-    assert markup.inline_keyboard[0][0].url == "tg://openmessage?chat_id=123&message_id=2"
+    assert markup.inline_keyboard[0][0].callback_data.startswith("basic_save:123:2:")
     text, markup = ui.view("private crew", scope="private")
     assert "Use @other" in text
     assert markup.inline_keyboard[0][0].copy_text.text == "Private crew.stl"
+
+
+@pytest.mark.parametrize("case", ["own", "other", "tampered", "restricted"])
+def test_basic_file_save_callback_is_bound_to_the_same_reader(tmp_path, case):
+    from app.bot import UI
+
+    save = AsyncMock(return_value=True)
+    other = AsyncMock()
+    readers = {"primary": SimpleNamespace(account_id=12, save_basic_post=save),
+               "reader2": SimpleNamespace(account_id=7, save_basic_post=other)}
+    bot = SimpleNamespace(id=89, token="test-token")
+    ui = UI(bot, Database(tmp_path / "save.sqlite"),
+            SimpleNamespace(owner_id=12, public_search_user_id=7))
+    ui.inventory = SimpleNamespace(readers=readers)
+    link = "tg://openmessage?chat_id=123&message_id=2"
+    button, _ = ui.post_action(12, 2, "model.rar", link=link)
+    sender = 7 if case == "other" else 12
+    data = button.callback_data.replace(":123:", ":124:") if case == "tampered" else button.callback_data
+    message = SimpleNamespace(chat=SimpleNamespace(type="private", id=sender),
+                              from_user=SimpleNamespace(id=bot.id))
+    event = SimpleNamespace(data=data, from_user=SimpleNamespace(id=sender), message=message, answer=AsyncMock())
+    if case == "restricted":
+        save.side_effect = errors.ChatForwardsRestrictedError(None)
+    asyncio.run(ui.callback(event))
+
+    other.assert_not_awaited()
+    if case in {"other", "tampered"}:
+        save.assert_not_awaited()
+        event.answer.assert_awaited_once_with("This file button is unavailable.", show_alert=True)
+    else:
+        save.assert_awaited_once_with(123, 2)
+        assert event.answer.await_args.kwargs["show_alert"]
+        expected = "Telegram blocks forwarding" if case == "restricted" else "Saved to your Saved Messages."
+        assert event.answer.await_args.args[0].startswith(expected)
